@@ -6,6 +6,12 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-11-21
+
+### Changed
+
+- Package metadata and docs follow the WeirdBrains public-content rules (Weird Brains LLC as the copyright holder, m3talsmith as the author, no machine details). No code or API changes.
+
 ## [0.8.1] - 2026-11-19
 
 ### Added
@@ -151,7 +157,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 - First release, extracted from Muninn: the Weirdnet libp2p node with identities, Kademlia,
   relays, hole punching and request-response protocols.
 
-[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.6.0...v0.7.0
