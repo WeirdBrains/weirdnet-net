@@ -6,6 +6,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-11-26
+
 ### Fixed
 
 - An accepted stream that both sides have ended stops counting against `Limits::max_streams` right away, instead of until its driver finishes lingering.
@@ -161,7 +163,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 - First release, extracted from Muninn: the Weirdnet libp2p node with identities, Kademlia,
   relays, hole punching and request-response protocols.
 
-[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.7.0...v0.8.0
