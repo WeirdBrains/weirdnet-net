@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-11-26: v0.8.3 released
+
+- What changed: released with `scripts/weirdnet_release.py --patch` from [`f12a40a`](https://github.com/WeirdBrains/weirdnet-net/commit/f12a40a06e9bfc2c3ba20f0049c72b31f937988a) (CI green on Linux, macOS, Windows, Android and iOS). Release commit [`641708d`](https://github.com/WeirdBrains/weirdnet-net/commit/641708d42cecb5198a5f1bebe1642de33cf57389), tag [v0.8.3](https://github.com/WeirdBrains/weirdnet-net/releases/tag/v0.8.3) (CI green on both), on [crates.io](https://crates.io/crates/weirdnet-net/0.8.3) and [docs.rs](https://docs.rs/weirdnet-net/0.8.3).
+- Checks run: the release script's checks (`cargo fmt --check`, clippy, `cargo test --locked`, `cargo package`) and `cargo publish` verification.
+- Not tested: relayed paths and live networks for this change.
+- What's left and next: apps pinning `=0.8.2` move to 0.8.3 to get the fix.
+
 ## 2026-11-26: ended streams free their `max_streams` slot (for 0.8.3)
 
 - What changed: an accepted stream that both sides have ended (closed or dropped) stops counting against `Limits::max_streams` as soon as its driver sees the end, instead of until the driver finishes its 2 s linger. The resume route stays registered during the linger, so a late resume is still answered. Asked for by the [Ymir](https://github.com/WeirdBrains/ymir) upload work, which opens many short streams on one connection. No API change. Commit SHA: see the commit that adds this entry.
