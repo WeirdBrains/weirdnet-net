@@ -6,6 +6,10 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- An accepted stream that both sides have ended stops counting against `Limits::max_streams` right away, instead of until its driver finishes lingering.
+
 ## [0.8.2] - 2026-11-21
 
 ### Changed

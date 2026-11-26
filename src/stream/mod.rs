@@ -45,7 +45,8 @@ pub struct Limits {
     pub window: usize,
     /// Largest data frame.
     pub max_frame: usize,
-    /// Streams of this protocol open at once from others (more are refused).
+    /// Streams of this protocol open at once from others (more are refused). A stream stops
+    /// counting once both sides have ended it (closed or dropped).
     pub max_streams: usize,
     /// New inbound streams waiting for [`Incoming::accept`] (more are refused).
     pub backlog: usize,
@@ -368,7 +369,15 @@ struct Resume {
     recv: u64,
 }
 
-type Registry = Arc<Mutex<HashMap<(PeerId, u64), mpsc::UnboundedSender<Resume>>>>;
+/// An accepted stream's route for resumes, and whether it still counts against
+/// [`Limits::max_streams`]: it stops counting once both sides have ended it, while its driver
+/// lingers to answer a late resume.
+struct Route {
+    resume: mpsc::UnboundedSender<Resume>,
+    live: bool,
+}
+
+type Registry = Arc<Mutex<HashMap<(PeerId, u64), Route>>>;
 
 fn stream_err(e: OpenError) -> crate::NetError {
     crate::NetError::Network(e.to_string())
@@ -460,7 +469,7 @@ pub(crate) fn accept(control: Control, protocol: StreamProtocol, limits: Limits,
                 let hello = tokio::time::timeout(HANDSHAKE, read_frame(&mut r, limits.max_frame)).await;
                 let Ok(Ok(Frame::Hello { resume, id, recv })) = hello else { return };
                 if resume {
-                    let to = registry.lock().ok().and_then(|m| m.get(&(peer, id)).cloned());
+                    let to = registry.lock().ok().and_then(|m| m.get(&(peer, id)).map(|r| r.resume.clone()));
                     match to {
                         Some(to) => {
                             let _ = to.unbounded_send(Resume { sub: (r, w), relayed, conn, recv });
@@ -471,7 +480,10 @@ pub(crate) fn accept(control: Control, protocol: StreamProtocol, limits: Limits,
                     }
                     return;
                 }
-                let full = registry.lock().map(|m| m.len() >= limits.max_streams || m.contains_key(&(peer, id))).unwrap_or(true);
+                let full = registry
+                    .lock()
+                    .map(|m| m.values().filter(|r| r.live).count() >= limits.max_streams || m.contains_key(&(peer, id)))
+                    .unwrap_or(true);
                 if full {
                     let _ = write_frame(&mut w, &Frame::Refuse(REFUSE_BUSY)).await;
                     return;
@@ -487,10 +499,18 @@ pub(crate) fn accept(control: Control, protocol: StreamProtocol, limits: Limits,
                 }
                 let (rtx, rrx) = mpsc::unbounded();
                 if let Ok(mut m) = registry.lock() {
-                    m.insert((peer, id), rtx);
+                    m.insert((peer, id), Route { resume: rtx, live: true });
                 }
                 let watch = control.watch();
-                let d = Driver::new(peer, protocol, id, false, limits, control, ends, info, watch, Some(rrx));
+                let slot = registry.clone();
+                let release = move || {
+                    if let Ok(mut m) = slot.lock()
+                        && let Some(r) = m.get_mut(&(peer, id))
+                    {
+                        r.live = false;
+                    }
+                };
+                let d = Driver::new(peer, protocol, id, false, limits, control, ends, info, watch, Some(rrx)).with_release(release);
                 d.run((r, w), relayed, conn).await;
                 if let Ok(mut m) = registry.lock() {
                     m.remove(&(peer, id));
@@ -547,6 +567,8 @@ struct Driver {
     /// `None` once the application dropped its end (an end, not a reset).
     reset_rx: Option<mpsc::UnboundedReceiver<()>>,
     last: Instant,
+    /// Called once both sides have ended the stream (frees its `max_streams` slot).
+    release: Option<Box<dyn FnOnce() + Send>>,
 }
 
 enum Step {
@@ -607,7 +629,13 @@ impl Driver {
             app_out: Some(ends.app_out),
             reset_rx: Some(ends.reset_rx),
             last: Instant::now(),
+            release: None,
         }
+    }
+
+    fn with_release(mut self, release: impl FnOnce() + Send + 'static) -> Self {
+        self.release = Some(Box::new(release));
+        self
     }
 
     /// Make `sub` the stream's substream; the peer has `peer_recv` bytes of ours.
@@ -688,6 +716,9 @@ impl Driver {
             }
             if done_at.is_none() && self.finished() {
                 done_at = Some(Instant::now());
+                if let Some(release) = self.release.take() {
+                    release();
+                }
             }
         }
     }

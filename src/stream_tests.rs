@@ -301,3 +301,39 @@ fn dropping_a_stream_ends_it_without_losing_what_was_written() {
     w.join().unwrap();
     assert!(got == data);
 }
+
+#[test]
+fn ended_streams_free_their_slot_before_the_driver_lingers_out() {
+    // Two slots; ten streams one after another on the same connection, each ended by both sides,
+    // well inside the time an ended stream's driver lingers. None may be refused as busy.
+    let b = start(mem(true));
+    let mut inc = b.accept_streams(P, Limits { max_streams: 2, ..Limits::default() }).unwrap();
+    let a = start(mem(false));
+    let addrs = [mem_addr(&b)];
+    let started = Instant::now();
+    for i in 0..10u8 {
+        let mut s = a.open_stream(b.peer_id(), &addrs, P, Limits::default()).unwrap_or_else(|e| panic!("stream {i}: {e}"));
+        s.write_all(&[i; 100]).unwrap();
+        s.close_write();
+        let mut t = inc.accept_timeout(Duration::from_secs(10)).unwrap();
+        let mut got = vec![];
+        t.read_to_end(&mut got).unwrap();
+        assert_eq!(got, vec![i; 100]);
+        t.write_all(&[i]).unwrap();
+        drop(t);
+        let mut back = vec![];
+        s.read_to_end(&mut back).unwrap();
+        assert_eq!(back, vec![i]);
+        drop(s);
+        // let the last acknowledgements cross
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // A stream still open on both sides keeps its slot.
+    let _s1 = a.open_stream(b.peer_id(), &addrs, P, Limits::default()).unwrap();
+    let _t1 = inc.accept_timeout(Duration::from_secs(10)).unwrap();
+    let _s2 = a.open_stream(b.peer_id(), &addrs, P, Limits::default()).unwrap();
+    let _t2 = inc.accept_timeout(Duration::from_secs(10)).unwrap();
+    let e = a.open_stream(b.peer_id(), &addrs, P, Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("too many"), "{e}");
+}
