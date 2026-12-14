@@ -6,6 +6,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-14
+
 ### Added
 
 - `Node::provide_many`, `Node::set_provide_limits` and `Node::provide_status`, with `ProvideLimits` and `ProvideStatus`.
@@ -14,6 +16,10 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 - A node can provide any number of DHT keys (content roots), not 1024. Keys it keeps for other peers have their own limit (65,536 by default), and value records 4,096.
 - Provided keys are announced and republished a few at a time (10 per second, 16 at once by default) instead of all at once, new keys first.
+
+### Fixed
+
+- Any number of provided DHT keys, announced a few at a time
 
 ## [0.8.3] - 2026-11-26
 
@@ -172,7 +178,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 - First release, extracted from Muninn: the Weirdnet libp2p node with identities, Kademlia,
   relays, hole punching and request-response protocols.
 
-[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.0...v0.8.1
