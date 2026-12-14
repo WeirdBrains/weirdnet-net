@@ -185,3 +185,125 @@ impl ChunkStore for DirStore {
         self.path(h).exists()
     }
 }
+
+/// Open file handles for stores that keep files whole: at most `max_open` at once, least
+/// recently used closed first, read by position so one handle serves concurrent readers. A
+/// handle is re-checked (size, modification time) at most every [`HandleCache::RECHECK`]
+/// and reopened if the file changed; callers verify what they read against its hash either way.
+pub struct HandleCache {
+    max_open: usize,
+    inner: Mutex<HandleLru>,
+}
+
+#[derive(Default)]
+struct HandleLru {
+    tick: u64,
+    open: HashMap<PathBuf, Handle>,
+}
+
+struct Handle {
+    file: std::sync::Arc<std::fs::File>,
+    used: u64,
+    checked: std::time::Instant,
+    seen: (u64, Option<std::time::SystemTime>),
+}
+
+fn stamp(m: &std::fs::Metadata) -> (u64, Option<std::time::SystemTime>) {
+    (m.len(), m.modified().ok())
+}
+
+#[cfg(unix)]
+fn pread(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+#[cfg(windows)]
+fn pread(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(f, buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pread(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = f;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
+impl HandleCache {
+    /// How often a handle in use is checked against its file.
+    pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn new(max_open: usize) -> Self {
+        HandleCache { max_open: max_open.max(1), inner: Mutex::new(HandleLru::default()) }
+    }
+
+    pub fn max_open(&self) -> usize {
+        self.max_open
+    }
+
+    /// How many handles are open.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|l| l.open.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn handle(&self, path: &std::path::Path) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+        let mut l = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        l.tick += 1;
+        let tick = l.tick;
+        if let Some(h) = l.open.get_mut(path) {
+            let fresh = h.checked.elapsed() < Self::RECHECK || h.file.metadata().is_ok_and(|m| stamp(&m) == h.seen);
+            if fresh {
+                h.used = tick;
+                h.checked = std::time::Instant::now();
+                return Ok(h.file.clone());
+            }
+            l.open.remove(path);
+        }
+        let file = std::fs::File::open(path)?;
+        let seen = stamp(&file.metadata()?);
+        let file = std::sync::Arc::new(file);
+        if l.open.len() >= self.max_open
+            && let Some(old) = l.open.iter().min_by_key(|(_, h)| h.used).map(|(p, _)| p.clone())
+        {
+            l.open.remove(&old);
+        }
+        l.open.insert(path.to_path_buf(), Handle { file: file.clone(), used: tick, checked: std::time::Instant::now(), seen });
+        Ok(file)
+    }
+
+    /// Fill `buf` from `path` at `offset`.
+    pub fn read_at(&self, path: &std::path::Path, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let f = self.handle(path)?;
+        pread(&f, buf, offset)
+    }
+
+    /// Close `path`'s handle (the file was replaced or removed).
+    pub fn invalidate(&self, path: &std::path::Path) {
+        if let Ok(mut l) = self.inner.lock() {
+            l.open.remove(path);
+        }
+    }
+
+    /// Close every handle.
+    pub fn clear(&self) {
+        if let Ok(mut l) = self.inner.lock() {
+            l.open.clear();
+        }
+    }
+}

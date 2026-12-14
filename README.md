@@ -92,14 +92,28 @@ response types, its own storage and its own policy; the crate brings the wire.
   expands to nothing.
 - `content`: files by content. `add_reader`/`add_bytes` split a file into content-defined
   chunks (an rsync-style rolling checksum, 16 to 256 KiB) in the application's `ChunkStore`
-  (`MemoryStore`, `DirStore` or its own) and return a `FileIndex`; the file's root is the
-  BLAKE3 hash of that index, and an edit changes only the chunks around it. A `Manifest` maps
-  paths to roots, sizes and app metadata, versioned and signed by a user key, with roots it
-  revokes. `serve(&node, store, allow)` answers `/weirdnet/content/1` for what `allow` lets
-  each peer have; `fetch` (or `fetch_async`) gets a root's index and the chunks the store
-  lacks from one or more `Source`s, checking every hash, so a newer version moves only its
-  changed chunks and an interrupted fetch picks up where it stopped. `fetch_range` gets only
-  the chunks under a byte range and `read_range` reads it. Public content goes in the DHT
+  (`MemoryStore`, `DirStore` or its own) and return a `FileRef` (root, size, chunk count);
+  the file's root is the BLAKE3 hash of its index, and an edit changes only the chunks around
+  it. Files of up to 1,864,134 chunks get the flat index every release has used
+  (`IndexFormat::Compat`, the default), so their roots are unchanged and 0.8 peers fetch them;
+  larger files get a tree of index nodes (`WNCIDX02`), so there is no per-file limit, and
+  `IndexFormat::Tree` asks for one at any size. `IndexReader` reads either kind a leaf at a
+  time. `add_reader_with` and `AddOptions` can index without storing chunks (for files kept
+  where they are), hash the file with SHA-256 and show every byte to an observer.
+  A `Manifest` maps paths to roots, sizes and app metadata, versioned and signed by a user key
+  (v1) or by k of n delegates (v2, `Manifest::sign_part`, `assemble`, `verify_with`), with
+  roots it revokes; v1 manifests keep their bytes, so 0.8 and 0.9 check each other's.
+  `serve(&node, store, ServeOptions)` answers `/weirdnet/content/1` as a `ServePolicy`
+  decides (`AllowAll`, `MembershipPolicy`, an `Allow` closure, or the application's own),
+  with a decision cache (`decision_ttl`, `Server::invalidate`) and a `served` hook for
+  accounting. `Fetch::start` takes a `FetchRequest` of one or more roots (each with an optional
+  range and `ChunkSink`) and sources, reports `Progress`, can be cancelled or given more
+  roots and sources, and ends in `FetchStats` or a typed `FetchError` (`NoSource`,
+  `NoDirectPath`, `Deadline`, `Cancelled`, `TooLarge` and so on); `FetchOptions` sets a
+  deadline and which relayed paths it may use (`RelayUse`). `fetch`, `fetch_range` and their
+  async forms wrap it. Every hash is checked, a newer version moves only its changed chunks,
+  an interrupted fetch picks up where it stopped, and a range fetch needs only the index nodes
+  and chunks under its range. Public content goes in the DHT
   with `Node::provide(&provider_key(&root))` (or `Node::provide_many` for many roots) and
   is found with `Node::providers`. A node may provide any number of keys; it announces new
   ones and republishes old ones a few at a time (`ProvideLimits`: rate, announcements in
@@ -108,7 +122,8 @@ response types, its own storage and its own policy; the crate brings the wire.
   a node serve the DHT without a public address, for a DHT on a LAN or a private network.
   Stores that keep files whole can implement `ChunkStore::get_at`, `put_at` and
   `have_map` (chunks by their place in a file, and which are here); fetches use them, and the
-  defaults go by hash. Chunking runs at about 1 GiB/s per core, with the same boundaries
+  defaults go by hash. `HandleCache` keeps a bounded set of open files for such stores.
+  Chunking runs at about 1 GiB/s per core, with the same boundaries
   (so the same roots) as every earlier release. `Protocol` (libp2p's multiaddr parts) is
   re-exported next to `Multiaddr`.
 - `member` and `join`: lasting membership. A `Membership` (resource, member's user id, a

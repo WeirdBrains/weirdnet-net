@@ -42,6 +42,11 @@ fn data(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// A flat index from the store.
+fn flat(s: &dyn ChunkStore, f: &content::FileRef) -> FileIndex {
+    FileIndex::decode(&s.get(&f.root).unwrap()).unwrap()
+}
+
 fn hashes(i: &FileIndex) -> HashSet<[u8; 32]> {
     i.chunks.iter().map(|c| c.1).collect()
 }
@@ -56,22 +61,24 @@ fn chunks_survive_an_insertion() {
     let mut b = a.clone();
     b.splice(1_500_000..1_500_000, b"an edit in the middle".iter().copied());
     let (sa, sb) = (MemoryStore::default(), MemoryStore::default());
-    let (ia, ib) = (content::add_bytes(&sa, &a).unwrap(), content::add_bytes(&sb, &b).unwrap());
+    let (fa, fb) = (content::add_bytes(&sa, &a).unwrap(), content::add_bytes(&sb, &b).unwrap());
+    let (ia, ib) = (flat(&sa, &fa), flat(&sb, &fb));
     assert_eq!(ia.size, a.len() as u64);
     assert!(ia.chunks.iter().all(|c| (c.0 as usize) <= content::MAX_CHUNK));
     assert!(ia.chunks.len() > 10, "{} chunks", ia.chunks.len());
     let changed = hashes(&ib).difference(&hashes(&ia)).count();
     assert!(changed <= 3, "{changed} of {} chunks changed", ib.chunks.len());
     let mut out = vec![];
-    content::write_to(&sb, &ib, &mut out).unwrap();
+    content::write_to(&sb, &fb.root, &mut out).unwrap();
     assert_eq!(out, b);
-    assert_eq!(content::index(&sb, &ib.root()).unwrap(), ib);
+    assert_eq!(content::index(&sb, &fb.root).unwrap().file(), fb);
+    assert_eq!(ib.root(), fb.root);
 }
 
 #[test]
 fn index_round_trips_and_rejects_garbage() {
     let s = MemoryStore::default();
-    let i = content::add_bytes(&s, &data(700_000, 2)).unwrap();
+    let i = flat(&s, &content::add_bytes(&s, &data(700_000, 2)).unwrap());
     assert_eq!(FileIndex::decode(&i.encode()).unwrap(), i);
     let mut bad = i.encode();
     bad[9] ^= 1;
@@ -79,7 +86,7 @@ fn index_round_trips_and_rejects_garbage() {
     assert!(FileIndex::decode(b"nope").is_err());
     let empty = content::add_bytes(&s, b"").unwrap();
     assert_eq!(empty.size, 0);
-    assert!(empty.chunks.is_empty());
+    assert_eq!(empty.chunks, 0);
 }
 
 #[test]
@@ -90,7 +97,7 @@ fn range_reads_cut_at_any_offset() {
     for (o, l) in [(0, 10), (12_345, 300_000), (d.len() as u64 - 5, 100), (d.len() as u64 + 5, 10), (0, u64::MAX)] {
         let end = (o.saturating_add(l)).min(d.len() as u64) as usize;
         let want = if (o as usize) < d.len() { &d[o as usize..end] } else { &[][..] };
-        assert_eq!(content::read_range(&s, &i, o, l).unwrap(), want, "{o}+{l}");
+        assert_eq!(content::read_range(&s, &i.root, o, l).unwrap(), want, "{o}+{l}");
     }
 }
 
@@ -102,7 +109,7 @@ fn dir_store_keeps_chunks() {
     let i = content::add_bytes(&s, &d).unwrap();
     let s2 = DirStore::new(&dir).unwrap();
     let mut out = vec![];
-    content::write_to(&s2, &content::index(&s2, &i.root()).unwrap(), &mut out).unwrap();
+    content::write_to(&s2, &i.root, &mut out).unwrap();
     assert_eq!(out, d);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -111,8 +118,8 @@ fn dir_store_keeps_chunks() {
 fn manifests_are_signed_and_checked() {
     let user = Keypair::generate_ed25519();
     let s = MemoryStore::default();
-    let r = content::add_bytes(&s, b"<h1>hi</h1>").unwrap().root_hex();
-    let e = |p: &str| ManifestEntry { path: p.into(), root: r.clone(), size: 11, meta: b"text/html".to_vec() };
+    let r = content::hex(&content::add_bytes(&s, b"<h1>hi</h1>").unwrap().root);
+    let e = |p: &str| ManifestEntry { path: p.into(), root: r.clone(), size: 11, meta: b"text/html".to_vec(), sealed: None };
     let d = |version, entries, revoked| ManifestDraft { id: "site".into(), version, entries, revoked, ..Default::default() };
     let now = crate::now_ms();
     let m = Manifest::sign(&user, d(2, vec![e("index.html"), e("a/b.html")], vec![]), now).unwrap();
@@ -147,26 +154,26 @@ fn fetch_gets_a_file_then_only_what_changed() {
     let v1 = data(2 << 20, 5);
     let i1 = content::add_bytes(&*hs, &v1).unwrap();
     let mine: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
-    let (got, st) = content::fetch(&me, &[src(&host)], &i1.root(), mine.clone()).unwrap();
+    let (got, st) = content::fetch(&me, &[src(&host)], &i1.root, mine.clone()).unwrap();
     assert_eq!(got, i1);
-    assert_eq!(st.chunks as usize, i1.chunks.len() + 1);
+    assert_eq!(st.chunks, i1.chunks + 1);
     let mut out = vec![];
-    content::write_to(&*mine, &got, &mut out).unwrap();
+    content::write_to(&*mine, &got.root, &mut out).unwrap();
     assert_eq!(out, v1);
 
     // version 2: an edit near the end
     let mut v2 = v1.clone();
     v2[1_900_000..1_900_100].copy_from_slice(&[7u8; 100]);
     let i2 = content::add_bytes(&*hs, &v2).unwrap();
-    let (_, st) = content::fetch(&me, &[src(&host)], &i2.root(), mine.clone()).unwrap();
+    let (_, st) = content::fetch(&me, &[src(&host)], &i2.root, mine.clone()).unwrap();
     assert!(st.chunks <= 4, "{} chunks for a 100-byte edit", st.chunks);
     assert!(st.bytes < 1 << 20);
     let mut out = vec![];
-    content::write_to(&*mine, &i2, &mut out).unwrap();
+    content::write_to(&*mine, &i2.root, &mut out).unwrap();
     assert_eq!(out, v2);
 
     // already here: nothing moves
-    let (_, st) = content::fetch(&me, &[src(&host)], &i2.root(), mine.clone()).unwrap();
+    let (_, st) = content::fetch(&me, &[src(&host)], &i2.root, mine.clone()).unwrap();
     assert_eq!(st.chunks, 0);
 }
 
@@ -180,10 +187,10 @@ fn fetch_spreads_over_peers_and_survives_a_missing_one() {
     for (k, h) in hosts.iter().enumerate() {
         let s: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
         let i = content::add_bytes(&*s, &d).unwrap();
-        root = i.root();
+        root = i.root;
         // the third host lacks every other chunk
         let allow: content::Allow = if k == 2 {
-            let odd: HashSet<[u8; 32]> = i.chunks.iter().skip(1).step_by(2).map(|c| c.1).collect();
+            let odd: HashSet<[u8; 32]> = flat(&*s, &i).chunks.iter().skip(1).step_by(2).map(|c| c.1).collect();
             Arc::new(move |_, h| !odd.contains(h))
         } else {
             everyone()
@@ -195,7 +202,7 @@ fn fetch_spreads_over_peers_and_survives_a_missing_one() {
     let (i, st) = content::fetch(&me, &sources, &root, mine.clone()).unwrap();
     assert!(st.from.len() >= 2, "from {:?}", st.from);
     let mut out = vec![];
-    content::write_to(&*mine, &i, &mut out).unwrap();
+    content::write_to(&*mine, &i.root, &mut out).unwrap();
     assert_eq!(out, d);
 }
 
@@ -205,19 +212,21 @@ fn fetch_fails_cleanly_when_no_one_has_it_and_resumes_later() {
     let d = data(1 << 20, 7);
     let hs: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
     let i = content::add_bytes(&*hs, &d).unwrap();
-    let withheld = i.chunks[3].1;
+    let withheld = flat(&*hs, &i).chunks[3].1;
     let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
-    let _srv = content::serve(&host, hs.clone(), Arc::new(move |_, h| *h != withheld || g.load(std::sync::atomic::Ordering::SeqCst))).unwrap();
+    let _srv =
+        content::serve(&host, hs.clone(), content::ServeOptions::allow(move |_, h| *h != withheld || g.load(std::sync::atomic::Ordering::SeqCst)))
+            .unwrap();
     let mine: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
-    let e = content::fetch(&me, &[src(&host)], &i.root(), mine.clone()).unwrap_err();
+    let e = content::fetch(&me, &[src(&host)], &i.root, mine.clone()).unwrap_err();
     assert!(e.to_string().contains("could not be fetched"), "{e}");
     assert!(content::fetch(&me, &[src(&host)], &[9u8; 32], mine.clone()).is_err());
 
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (_, st) = content::fetch(&me, &[src(&host)], &i.root(), mine.clone()).unwrap();
+    let (_, st) = content::fetch(&me, &[src(&host)], &i.root, mine.clone()).unwrap();
     assert_eq!(st.chunks, 1, "only the missing chunk");
-    assert!(content::complete(&*mine, &i));
+    assert!(content::complete(&*mine, &i.root).unwrap());
 }
 
 #[test]
@@ -228,9 +237,9 @@ fn fetch_range_gets_only_the_covering_chunks() {
     let i = content::add_bytes(&*hs, &d).unwrap();
     let _srv = content::serve(&host, hs, everyone()).unwrap();
     let mine: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
-    let (b, st) = content::fetch_range(&me, &[src(&host)], &i.root(), 2_000_000, 50_000, mine).unwrap();
+    let (b, st) = content::fetch_range(&me, &[src(&host)], &i.root, 2_000_000, 50_000, mine).unwrap();
     assert_eq!(b, &d[2_000_000..2_050_000]);
-    assert!(st.chunks <= 4 && (st.chunks as usize) < i.chunks.len() / 4, "{} of {}", st.chunks, i.chunks.len());
+    assert!(st.chunks <= 4 && st.chunks < i.chunks / 4, "{} of {}", st.chunks, i.chunks);
 }
 
 #[test]
@@ -239,8 +248,8 @@ fn the_server_refuses_what_allow_refuses() {
     let hs: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
     let i = content::add_bytes(&*hs, b"secret").unwrap();
     let mp = me.peer_id();
-    let _srv = content::serve(&host, hs, Arc::new(move |p, _| *p != mp)).unwrap();
-    assert!(content::fetch(&me, &[src(&host)], &i.root(), Arc::new(MemoryStore::default())).is_err());
+    let _srv = content::serve(&host, hs, content::ServeOptions::allow(move |p, _| *p != mp)).unwrap();
+    assert!(content::fetch(&me, &[src(&host)], &i.root, Arc::new(MemoryStore::default())).is_err());
 }
 
 /// A store that keeps chunks by place: it records `put_at`/`get_at` calls and keeps a
@@ -289,20 +298,21 @@ fn fetched_chunks_go_to_their_place_and_the_index_by_hash() {
     let idx = content::add_bytes(&*sa, &file).unwrap();
     let _srv = content::serve(&a, sa, everyone()).unwrap();
     let placed = Arc::new(Placed::default());
-    let (got, stats) = content::fetch(&b, &[src(&a)], &idx.root(), placed.clone()).unwrap();
+    let (got, stats) = content::fetch(&b, &[src(&a)], &idx.root, placed.clone()).unwrap();
     assert_eq!(got, idx);
-    assert_eq!(stats.chunks, idx.chunks.len() as u64 + 1);
+    assert_eq!(stats.chunks, idx.chunks + 1);
+    let fi = flat(&*placed, &idx);
     // the index went through put (never put_at); every chunk through put_at, at its place
-    assert_eq!(*placed.plain_puts.lock().unwrap(), vec![idx.root()]);
+    assert_eq!(*placed.plain_puts.lock().unwrap(), vec![idx.root]);
     let mut at = placed.puts_at.lock().unwrap().clone();
     at.sort_by_key(|c| c.chunk.ordinal);
-    assert_eq!(at, idx.chunk_refs().map(|chunk| ChunkAt { root: idx.root(), chunk }).collect::<Vec<_>>());
+    assert_eq!(at, fi.chunk_refs().map(|chunk| ChunkAt { root: idx.root, chunk }).collect::<Vec<_>>());
     // reading the file back goes by place too
     let mut out = vec![];
-    content::write_to(&*placed, &idx, &mut out).unwrap();
+    content::write_to(&*placed, &idx.root, &mut out).unwrap();
     assert_eq!(out, file);
-    assert_eq!(placed.gets_at.load(std::sync::atomic::Ordering::Relaxed), idx.chunks.len() as u64);
-    let r = content::read_range(&*placed, &idx, 100_000, 50_000).unwrap();
+    assert_eq!(placed.gets_at.load(std::sync::atomic::Ordering::Relaxed), idx.chunks);
+    let r = content::read_range(&*placed, &idx.root, 100_000, 50_000).unwrap();
     assert_eq!(r, file[100_000..150_000]);
 }
 
@@ -316,17 +326,17 @@ fn fetches_trust_the_have_map_over_has() {
     // every chunk and the index are in the store, but its have-map lists only the first half
     let placed = Arc::new(Placed::default());
     content::add_bytes(&placed.inner, &file).unwrap();
-    let n = idx.chunks.len() as u64;
+    let n = idx.chunks;
     let mut have = HaveMap::new(n);
     for i in 0..n / 2 {
         have.set(i, true);
     }
-    placed.have.lock().unwrap().insert(idx.root(), have);
-    assert!(!content::complete(&*placed, &idx));
-    let (_, stats) = content::fetch(&b, &[src(&a)], &idx.root(), placed.clone()).unwrap();
+    placed.have.lock().unwrap().insert(idx.root, have);
+    assert!(!content::complete(&*placed, &idx.root).unwrap());
+    let (_, stats) = content::fetch(&b, &[src(&a)], &idx.root, placed.clone()).unwrap();
     assert_eq!(stats.chunks, n - n / 2, "only the chunks the map lacks, and not the index");
     assert!(placed.plain_puts.lock().unwrap().is_empty());
-    assert!(content::complete(&*placed, &idx));
+    assert!(content::complete(&*placed, &idx.root).unwrap());
     assert!(placed.puts_at.lock().unwrap().iter().all(|c| c.chunk.ordinal >= n / 2));
 }
 
@@ -353,10 +363,11 @@ fn have_maps_count_set_and_round_trip() {
 fn stores_without_places_keep_working() {
     // MemoryStore and DirStore only implement get/put/has: the defaults go by hash
     let s = MemoryStore::default();
-    let idx = content::add_bytes(&s, &data(300_000, 33)).unwrap();
+    let f = content::add_bytes(&s, &data(300_000, 33)).unwrap();
+    let idx = flat(&s, &f);
     let c = idx.chunk_refs().nth(1).unwrap();
-    let at = ChunkAt { root: idx.root(), chunk: c };
+    let at = ChunkAt { root: f.root, chunk: c };
     assert_eq!(s.get_at(&at), s.get(&c.hash));
-    assert!(s.have_map(&idx.root()).is_none());
+    assert!(s.have_map(&f.root).is_none());
     assert_eq!(c.offset, idx.chunks[0].0 as u64);
 }

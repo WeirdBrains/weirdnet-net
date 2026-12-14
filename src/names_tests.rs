@@ -273,8 +273,8 @@ fn content_providers_are_found_in_the_dht() {
     wait("bootstrap", || b.status().connected.contains(&r.peer_id().to_string()) && c.status().connected.contains(&r.peer_id().to_string()));
     use crate::content::{self, ChunkStore, MemoryStore};
     let store: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
-    let root = content::add_bytes(&*store, b"a public file").unwrap().root();
-    let _srv = content::serve(&b, store, Arc::new(|_, _| true)).unwrap();
+    let root = content::add_bytes(&*store, b"a public file").unwrap().root;
+    let _srv = content::serve(&b, store, content::ServeOptions::allow(|_, _| true)).unwrap();
     let key = content::provider_key(&root);
     let mut found = vec![];
     wait("provider", || {

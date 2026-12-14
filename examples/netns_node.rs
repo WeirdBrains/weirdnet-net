@@ -112,7 +112,7 @@ fn main() {
             let n: N = Node::start(&WEIRDNET, key(a(1)), cfg, Arc::new(H)).unwrap();
             let store: Arc<dyn ChunkStore> = Arc::new(MemoryStore::default());
             let idx = content::add_bytes(&*store, &file()).unwrap();
-            let _srv = content::serve(&n, store, Arc::new(|_, _| true)).unwrap();
+            let _srv = content::serve(&n, store, content::ServeOptions::allow(|_, _| true)).unwrap();
             let mut inc = n.accept_streams(ECHO, Limits::default()).unwrap();
             std::thread::spawn(move || {
                 while let Some(mut s) = inc.accept() {
@@ -128,7 +128,7 @@ fn main() {
                     });
                 }
             });
-            eprintln!("host {} file {}", n.peer_id(), idx.root_hex());
+            eprintln!("host {} file {}", n.peer_id(), content::hex(&idx.root));
             run_forever(&n)
         }
         "client" => std::process::exit(client(&args)),
@@ -215,7 +215,7 @@ fn client(args: &[String]) -> i32 {
     let mut f = content::fetch(
         &n,
         &[Source { peer, addrs: addrs.clone() }],
-        &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root(),
+        &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root,
         Arc::new(MemoryStore::default()),
     );
     if f.is_err() {
@@ -223,7 +223,7 @@ fn client(args: &[String]) -> i32 {
         f = content::fetch(
             &n,
             &[Source { peer, addrs }],
-            &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root(),
+            &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root,
             Arc::new(MemoryStore::default()),
         );
     }

@@ -4067,6 +4067,36 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "weirdnet-keys",
+ "weirdnet-net 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "zeroize",
+]
+
+[[package]]
+name = "weirdnet-net"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3521ffd195670cc0dfa033969b9a95576e2831dd23576f5b54ce8e3b9a2365c"
+dependencies = [
+ "base64",
+ "blake3",
+ "cbor4ii",
+ "chacha20poly1305",
+ "futures",
+ "hex",
+ "hickory-resolver",
+ "jni-sys",
+ "libp2p",
+ "ndk-context",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "weirdnet-keys",
  "zeroize",
 ]
 

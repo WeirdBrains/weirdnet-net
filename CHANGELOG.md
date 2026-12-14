@@ -6,6 +6,22 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A tree index (`WNCIDX02`) for files past the flat index's reach: `IndexFormat` (`Compat`, the default, keeps the flat index up to `COMPAT_MAX_CHUNKS` = 1,864,134 chunks, so every root 0.8 can make is unchanged; `Tree`), `FileRef`, `IndexReader` (`open` takes `&dyn ChunkStore`), `LEAF_CHUNKS`, `FANOUT`, `MAX_DEPTH`, `COMPAT_MAX_INDEX` and `compat_is_flat`. The tree layout is frozen and pinned by test vectors.
+- `add_reader_with` with `AddOptions` (`format`, `store_chunks`, `sha256`, a byte observer) and `AddReport`.
+- `Fetch` (`start`, `progress`, `add_source`, `add_root`, `cancel`, `done`, `wait`), `FetchRequest` with `RootRequest`s (range, resource, `ChunkSink`), `FetchOptions` (deadline, `RelayUse`), `Progress` (with `present`), `SourceProgress` and `FetchError`.
+- `ServePolicy` (`decide`, `served`), `AllowAll`, `DenyAll`, `MembershipPolicy` and `Resource`, `ServeOptions` (policy, `decision_ttl`, `accept_protocol_1`, per-peer limits), `ServeRequest`, `Requested`, `Route`, `Decision`, `Hello` (memberships, an opaque credential, a resource), and `Server::invalidate`, `invalidate_all` and `options`.
+- v2 manifests signed by k of n delegates: `Delegates`, `ManifestSig`, `Manifest::sign_part`, `assemble` and `verify_with`, `next_delegates`, and `SealedEntry` on `ManifestEntry`. The manifest id stays the one the application chose.
+- `HandleCache`: the bounded set of open files a file-backed store reads from, now public.
+
+### Changed
+
+- Breaking: `add_reader` and `add_bytes` return `FileRef`; `index` returns an `IndexReader`; `complete`, `write_to` and `read_range` take a root; `complete` returns a `Result`.
+- Breaking: `fetch`, `fetch_async`, `fetch_range` and `fetch_range_async` return `FileRef` and `FetchError` (it converts into `NetError`).
+- Breaking: `serve` takes `impl Into<ServeOptions>`; an `Allow` closure converts (asked on every request, as before), and `ServeOptions::allow` wraps a closure. The default options deny everything.
+- Breaking: `Manifest`, `ManifestEntry`, `ManifestDraft`, `FetchStats` and the new option and request types are `#[non_exhaustive]` with constructors; `Manifest` and `ManifestEntry` gain fields that v1 manifests leave out, so v1 manifests keep their bytes and signatures.
+
 ## [0.8.5] - 2026-12-14
 
 ### Added

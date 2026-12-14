@@ -94,6 +94,8 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+mod content09_tests;
+#[cfg(test)]
 mod content_tests;
 #[cfg(test)]
 mod discovery_tests;
@@ -103,6 +105,8 @@ mod dnsaddr_tests;
 mod events_tests;
 #[cfg(test)]
 mod ingress_tests;
+#[cfg(test)]
+mod interop08_tests;
 #[cfg(test)]
 mod member_tests;
 #[cfg(test)]

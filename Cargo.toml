@@ -43,6 +43,8 @@ ndk-context = "0.1.1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 0.8 interop tests (src/interop08_tests.rs)
+weirdnet-net-084 = { package = "weirdnet-net", version = "=0.8.4" }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
