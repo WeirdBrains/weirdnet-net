@@ -391,19 +391,38 @@ no size caps; abuse is held back by flow control, concurrency limits and fair sh
 ## 7. Have-maps and partial seeds
 
 ```rust
-pub enum HaveMap { Full, None, Ranges(Vec<(u64, u64)>), Bits(Vec<u8>) }
-pub async fn have_map<Q: Message, R: Message>(node: &Node<Q, R>, src: &Source, root: &Hash) -> Result<HaveMap>;
+/// Which of a file's chunks a store holds, one bit per chunk ordinal.
+pub struct HaveMap { /* chunks, bits */ }
+impl HaveMap {
+    pub fn new(chunks: u64) -> Self;
+    pub fn from_bytes(chunks: u64, bits: Vec<u8>) -> Option<Self>;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn len(&self) -> u64;
+    pub fn has(&self, ordinal: u64) -> bool;
+    pub fn set(&mut self, ordinal: u64);
+    pub fn count(&self) -> u64;
+    pub fn is_complete(&self) -> bool;
+}
+pub trait ChunkStore {
+    // ... get, put, has ...
+    fn get_at(&self, at: &ChunkAt) -> Option<Vec<u8>> { /* by hash */ }
+    fn put_at(&self, at: &ChunkAt, bytes: &[u8]) -> std::io::Result<()> { /* by hash */ }
+    fn have_map(&self, root: &Hash) -> Option<HaveMap> { None }
+}
 ```
 
-- A complete seed answers `Full` (one byte). A partial seed answers ranges of ordinals,
-  or a bitmap when ranges would be longer.
-- `HaveSubscribe` streams `HaveDelta` frames as chunks complete (batched, at most one
-  per second or per 64 chunks), so a node that just fetched a checkpoint starts serving it
-  while it is still arriving.
-- A partial seed may provide the root as soon as it holds its index; fetchers learn what it
-  has from the have-map.
-- `FileStore` keeps the have-bitmap per root (section 4); other stores answer by asking
-  `has` chunk by chunk, or not at all.
+- Shipped in 0.8.5: the local have-map. A fetch asks the store's `have_map(root)` before it
+  asks for anything and trusts it over `has`; it stores chunks with `put_at` (at every place a
+  chunk occurs) and index nodes with `put`. `write_to`, `read_range` and `complete` read
+  through them. A store that wraps another must forward `get_at`, `put_at` and `have_map`,
+  or it silently becomes a hash-keyed store (documented on the trait).
+- A chunk whose received length differs from the index's stated length is refused before
+  `put` or `put_at` (its bytes match its hash, so the index lies): the fetch fails with
+  `FetchError::Invalid` and nothing is written.
+- Later, with protocol 2 (additive): asking a source for its have-map (a complete seed answers
+  in one byte, a partial one with ranges or the bitmap), and `HaveSubscribe` deltas as chunks
+  complete, so a partial seed can serve while it is still fetching. A partial seed may provide
+  the root as soon as it holds the index.
 
 ## 8. Providers at scale
 
@@ -424,119 +443,159 @@ pub async fn have_map<Q: Message, R: Message>(node: &Node<Q, R>, src: &Source, r
 ## 9. Paths: direct first, bulk relays only
 
 ```rust
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RelayUse { Never, #[default] BulkRelaysOnly, Any }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayUse { Never, #[default] BulkRelaysOnly, Listed(Vec<PeerId>), Any }
+// in FetchOptions: pub relay: RelayUse
 ```
 
-- Streams already move from a relayed path to a direct one when hole punching succeeds. A
-  bulk fetch from a source reachable only through a relay first waits up to 10 s for that
-  upgrade.
-- With `BulkRelaysOnly` it then uses the relayed path only if the relay says it carries
-  bulk data. Until relays advertise that (a later change; section 15, request 9), a relay
-  with libp2p's default limits (128 KiB and 2 minutes per circuit) counts as signaling-only,
-  and the source is skipped with `FetchError::NoDirectPath` so the app can say why.
-- `Never` skips relayed sources; `Any` is today's behaviour.
+- `Never`: direct connections only. `Listed`: direct, or through the listed relays only.
+  Both are enforced twice: relayed addresses the setting forbids are dropped before dialing,
+  and the connection a stream actually opened on is checked (`Stream::path` and
+  `Stream::relay`), before the first request and before every batch, since a stream can move
+  between paths. That covers sources with no addresses, which use whatever connection the
+  node already has. A source refused this way drops out; if no source had an allowed path the
+  fetch fails with `FetchError::NoDirectPath`.
+- `BulkRelaysOnly` (the default) uses relayed paths only through relays that carry bulk data.
+  Until relays state their limits, every relay counts as bulk-capable, so relays the user
+  configured are never skipped; today it behaves as `Any`.
+- Streams already move from a relayed path to a direct one when hole punching succeeds.
 
 ## 10. Access: the serve policy, memberships and sealed resources
 
-Today `Allow` is `Fn(&PeerId, &Hash) -> bool`, asked for every chunk with only the
-chunk's hash, so an app that guards by resource needs a chunk-to-resource table.
+0.8's `Allow` is `Fn(&PeerId, &Hash) -> bool`, asked for every chunk with only the chunk's
+hash, so an app that guards by resource needs a chunk-to-resource table.
 
 ```rust
-pub struct ServeRequest<'a> {
-    pub peer: &'a PeerId,
+#[non_exhaustive]
+pub struct ServeRequest {
+    pub peer: PeerId,
     /// The file the request is for (None: a protocol-1 request by hash alone).
-    pub root: Option<&'a Hash>,
-    pub what: Requested,
-    pub path: Path,
-    /// Memberships the peer presented on this stream.
-    pub memberships: &'a [crate::member::Membership],
+    pub root: Option<Hash>,
+    pub what: Requested,          // Index, Node(Hash), Chunks { first, count }, Hash(Hash), HaveMap
+    pub route: Route,             // Direct or Relayed
+    pub presented: Vec<Presented>,
+    pub credential: Vec<u8>,      // opaque, the application's own scheme
+    pub resource: Option<String>,
 }
-pub enum Requested { Index, Chunks { first: u64, count: u64 }, Hash(Hash), HaveMap }
+#[non_exhaustive]
 pub enum Decision { Allow, Deny }
 
 pub trait ServePolicy: Send + Sync + 'static {
-    fn decide(&self, req: &ServeRequest<'_>) -> Decision;
+    fn decide(&self, req: &ServeRequest) -> Decision;
+    fn served(&self, req: &ServeRequest, bytes: u64) {}
 }
-/// Today's closures keep working: asked with the root, or the hash for protocol 1.
-impl ServePolicy for Allow { /* ... */ }
+impl ServePolicy for Allow { /* asked with the root, or the hash on protocol 1 */ }
 
-pub fn serve_with<Q: Message, R: Message>(node: &Node<Q, R>, store: Arc<dyn ChunkStore>, opts: ServeOptions) -> Result<Server>;
+#[non_exhaustive]
+pub struct ServeOptions {
+    pub policy: Arc<dyn ServePolicy>,   // default: DenyAll
+    pub decision_ttl: Duration,         // default 60 s; 0 = ask on every request
+    pub accept_protocol_1: bool,        // default true
+    pub max_rate_per_peer: u64,
+    pub max_streams_per_peer: usize,
+}
+pub fn serve<Q: Message, R: Message>(node: &Node<Q, R>, store: Arc<dyn ChunkStore>, opts: impl Into<ServeOptions>) -> Result<Server>;
+impl Server {
+    pub fn invalidate(&self, peer: &PeerId, root: Option<&Hash>);
+    pub fn invalidate_all(&self);
+}
 ```
 
-- The decision is made once per (peer, root) per stream and cached for 60 s, not per chunk.
-- **Memberships (small fit, included).** `member::MembershipPolicy` maps roots to resources
-  (from the manifests the server holds), checks the presented `Membership`'s signature by the
-  manifest owner, its expiry, and `Revocations` (from the manifest's
-  `member_revocations`), then asks an app callback whether the role may read. Role meaning
-  stays with the app (and [weirdnet-access](https://crates.io/crates/weirdnet-access) there);
-  this crate doesn't depend on it.
-- **Protocol-1 requests carry no root**, so a policy for private content denies them; private
-  content is served only over protocol 2.
-- **Sealed resources (encryption for private content).** Connections are already
-  Noise-encrypted end to end, relays included, so a sealed stream would add little. What a
-  misconfigured hook or an untrusted seeder can leak is plaintext at rest and served. A sealed
-  resource encrypts each chunk before it is chunk-hashed: key = HKDF(resource key, BLAKE3 of
-  the plaintext chunk), XChaCha20-Poly1305 with that key and a fixed nonce (convergent within
-  the resource only), through [weirdnet-keys](https://crates.io/crates/weirdnet-keys). The
-  index lists ciphertext hashes, so any peer can store, check and serve chunks without being
-  able to read them, and members decrypt with the resource key they got with their
-  membership. The manifest entry marks the file sealed (`ManifestEntry::sealed`). Cost: no
-  dedupe across resources.
+- Decisions are cached for `decision_ttl` under the peer, the root (or the chunk hash alone on
+  protocol 1), the resource, and hashes of the credential and of what was presented, so a
+  request that presents a credential is never answered by an earlier decision made without it.
+  An `Allow` closure converted into options is asked on every request, as in 0.8.
+- `invalidate(peer, Some(root))` forgets the peer's decisions for that root and every
+  hash-keyed (protocol-1) decision for the peer, because a protocol-1 request names only a
+  chunk, not its file; so a resume after access was revoked is refused. `invalidate(peer,
+  None)` forgets all of the peer's decisions.
+- **Memberships.** `MembershipPolicy::new(profile, resources, may_read)` takes a callback from
+  a root to its `Resource`s (`id`, `issuers`, `revocations`, from the manifests the server
+  holds), accepts a presented `Membership` issued by any of the resource's issuers (such as the
+  user ids of its delegate set), checks its signature, expiry and the member's card for the
+  requesting node and the revocations, then asks `may_read`. Role meaning stays with the app
+  (and [weirdnet-access](https://crates.io/crates/weirdnet-access) there).
+- **Protocol-1 requests carry no root and no credentials**, so a policy for private content
+  denies them; private content is served over protocol 2, where `Hello` carries
+  `presented`, `credential` and `resource` once per stream.
+- **Sealed resources.** See section 19, item 13: a per-chunk key list, encrypted under the
+  resource key, in the sealed manifest entry.
 
 ## 11. Multi-signer manifests
 
 ```rust
+#[non_exhaustive]
 pub struct Delegates { pub threshold: u8, pub keys: Vec<Vec<u8>> }   // user public keys
+impl Delegates { pub fn new(threshold: u8, keys: Vec<Vec<u8>>) -> Self; pub fn id(&self) -> String; pub fn user_ids(&self) -> Vec<String>; }
+#[non_exhaustive]
 pub struct ManifestSig { pub key: Vec<u8>, pub sig: Vec<u8> }
+impl ManifestSig { pub fn new(key: Vec<u8>, sig: Vec<u8>) -> Self; }
 
 impl Manifest {
-    /// One delegate's signature over a draft.
-    pub fn sign_part(user: &Keypair, draft: &ManifestDraft, delegates: &Delegates, now: i64) -> Result<ManifestSig>;
-    /// A manifest from a draft and at least threshold signatures.
-    pub fn assemble(draft: ManifestDraft, delegates: Delegates, sigs: Vec<ManifestSig>, now: i64) -> Result<Manifest>;
-    /// Check against the delegate set in force (from the previous version or the genesis).
+    /// One delegate's signature over a draft; every delegate signs the same draft and issued_at.
+    pub fn sign_part(user: &Keypair, draft: &ManifestDraft, delegates: &Delegates, issued_at: i64) -> Result<ManifestSig>;
+    /// A manifest from a draft and at least threshold distinct delegates' signatures.
+    pub fn assemble(draft: ManifestDraft, delegates: &Delegates, sigs: Vec<ManifestSig>, issued_at: i64) -> Result<Manifest>;
+    /// Check against the delegate set the application holds in force for this id.
     pub fn verify_with(&self, delegates: &Delegates, now: i64) -> Result<()>;
 }
 ```
 
-- Manifest `v: 2` adds `delegates` (hash of the delegate set it was signed under),
-  `next_delegates` (optional, to change the set; needs threshold signatures of the current
-  set) and `sigs`. `id` is the hash of a signed genesis record that names the first set.
-- v1 manifests (one user key) are unchanged. A 0.8 peer rejects v2 ("unknown version"), so
-  multi-owner content needs 0.9 on both ends.
+- Manifest `v: 2` adds `delegates` (`Delegates::id` of the set that signed it), optional
+  `next_delegates` (the set for later versions, for the app to adopt) and `sigs`. A sealed
+  entry also makes a manifest v2, even with one signer.
+- The `id` stays the one the application chose; there is no genesis record. The application
+  holds the delegate set in force for each id and passes it to `verify_with`. A single-signer
+  manifest passes `verify_with` when the threshold is 1 and the signer is in the set.
+  Membership revocations in a delegated manifest must be issued by delegates.
+- v1 manifests (one user key) keep their bytes: the new fields are left out when empty, so 0.8
+  and 0.9 verify each other's v1 manifests. A 0.8 peer rejects v2 ("unknown version").
 
 ## 12. Async fetch, ranges and progress
 
 ```rust
-pub struct FetchRequest {
-    pub root: Hash,
-    pub sources: Vec<Source>,
-    pub store: Arc<dyn ChunkStore>,
-    pub range: Option<std::ops::Range<u64>>,
-    /// Bytes go here as they are verified (in order, or by offset).
-    pub sink: Option<Box<dyn ChunkSink>>,
-    pub options: FetchOptions,
-}
+#[non_exhaustive]
+pub struct Source { pub peer: PeerId, pub addrs: Vec<Multiaddr> }
+impl Source { pub fn new(peer: PeerId) -> Self; pub fn addrs(self, addrs: impl IntoIterator<Item = Multiaddr>) -> Self; }
+
+#[non_exhaustive]
+pub struct RootRequest { pub root: Hash, pub range: Option<Range<u64>>, pub resource: Option<String>, pub sink: Option<Box<dyn ChunkSink>> }
+#[non_exhaustive]
+pub struct FetchRequest { pub roots: Vec<RootRequest>, pub sources: Vec<Source>, pub store: Arc<dyn ChunkStore>, pub hello: Hello, pub options: FetchOptions }
+impl FetchRequest { pub fn new(store: Arc<dyn ChunkStore>) -> Self; /* root, source, sources, hello, options */ }
+#[non_exhaustive]
+pub struct FetchOptions { pub streams_per_source: usize, pub max_rate: u64, pub deadline: Option<Instant>, pub relay: RelayUse, pub write_window: usize }
 pub trait ChunkSink: Send + 'static {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()>;
     fn in_order(&self) -> bool { false }
 }
-pub struct Progress { pub bytes: u64, pub of: u64, pub chunks: u64, pub chunks_of: u64, pub rate: u64, pub sources: Vec<SourceProgress> }
-pub struct SourceProgress { pub peer: PeerId, pub bytes: u64, pub rate: u64, pub path: Path, pub state: SourceState }
+#[non_exhaustive]
+pub struct Progress { pub bytes: u64, pub of: u64, pub present: u64, pub chunks: u64, pub chunks_of: u64, pub rate: u64, pub roots_done: usize, pub roots: usize, pub sources: Vec<SourceProgress> }
 
 pub struct Fetch { /* handle */ }
 impl Fetch {
     pub fn start<Q: Message, R: Message>(node: &Node<Q, R>, req: FetchRequest) -> Fetch;
     pub fn progress(&self) -> tokio::sync::watch::Receiver<Progress>;
     pub fn add_source(&self, src: Source);
-    pub fn cancel(self);
-    pub async fn done(self) -> std::result::Result<FetchStats, FetchError>;
+    pub fn add_root(&self, r: impl Into<RootRequest>) -> bool;
+    pub fn cancel(&self);
+    pub fn is_finished(&self) -> bool;
+    pub fn detach(self);
+    pub async fn done(self) -> Result<FetchStats, FetchError>;
+    pub fn wait(self) -> Result<FetchStats, FetchError>;
 }
+#[non_exhaustive]
+pub enum FetchError { NoSource { root }, Denied { root }, NoDirectPath, Deadline, Cancelled, Store(String), TooLarge { hash, len, max }, Invalid(String), Incomplete { root, missing } }
 ```
 
-`fetch`, `fetch_async` and `fetch_range` remain as wrappers over `Fetch`
-(`fetch_range` gets an async twin, `fetch_range_async`).
+- Roots are fetched one after another. `add_root` appends while the fetch runs and returns
+  `false` once it has ended in any way (done, failed or cancelled).
+- Dropping a `Fetch` stops it, as dropping the future of `fetch_async` did in 0.8: keep the
+  handle for as long as the fetch should run, or call `detach` to let it finish on its own.
+- `Progress.present` counts bytes of what was asked for that were already in the store.
+- `fetch`, `fetch_async`, `fetch_range` and `fetch_range_async` are wrappers over `Fetch` and
+  return `FileRef` and `FetchError`.
 
 ## 13. Chunking speed
 
@@ -676,11 +735,12 @@ with how they are met:
    `serde(default, skip_serializing_if)`, so a v1 manifest serializes to the same bytes as in
    0.8 and its signature still checks. A test signs with the published 0.8.4 crate and verifies
    on 0.9; another signs v1 on 0.9 and verifies on 0.8.4. A manifest with a sealed entry or
-   `next_delegates` is v2; 0.8 refuses it (bad signature over a body it reads without those
-   fields), which is the clean failure wanted.
+   `next_delegates` (or delegates' signatures) is v2, and 0.8 rejects it with "unknown version",
+   which is the clean failure wanted.
 2. **Room to grow.** `#[non_exhaustive]` with `Default` and constructors on `Manifest`,
    `ManifestEntry`, `ManifestDraft`, `FetchStats`, `FetchOptions`, `FetchRequest`,
-   `ServeOptions`, `ServeRequest` and `Progress`. `ServeRequest` and `FetchRequest` have
+   `ServeOptions`, `ServeRequest` and `Progress`; also on `Decision`, `Source` (`Source::new(peer).addrs(..)`),
+   `FileRef`, `ChunkRef`, `ChunkAt`, `IndexFormat`, `Delegates` and `ManifestSig` (`ManifestSig::new`). `ServeRequest` and `FetchRequest` have
    constructors but no `Default`: a request needs a peer, and a fetch needs a store (a default
    store would silently fetch into memory).
 3. **v2 keeps the app-chosen id.** `Manifest::sign_part(user, &draft, &delegates, issued_at)`,
@@ -698,7 +758,8 @@ with how they are met:
    protocol 2: on protocol 1 a refusal looks like not having it.
 6. **Several roots.** `FetchRequest` holds a list of `RootRequest { root, range, resource, sink }`
    fetched one after another, and `Fetch::add_root` appends while it runs (it returns false
-   once the fetch has finished).
+   once the fetch has ended in any way). Dropping a `Fetch` stops it, as dropping the future
+   did in 0.8; `Fetch::detach` lets it run to its end without the handle.
 7. **`IndexReader::open` takes `&dyn ChunkStore`.**
 8. **Adding without storing** (§2 API): `store_chunks`, the byte observer and SHA-256.
 9. **Credentials.** `Hello` (sent once per protocol 2 stream) and `ServeRequest` carry
@@ -706,9 +767,10 @@ with how they are met:
    scheme, and an optional `resource`; a `RootRequest` (a Want) may name its own resource.
 10. **Decision cache.** `ServeOptions::decision_ttl` (60 s by default, 0 = ask on every request),
     `Server::invalidate(peer, Some(root) | None)` and `invalidate_all`, and
-    `ServePolicy::served(req, bytes)` after each answer. An `Allow` closure converted into
-    options is asked on every request, as in 0.8. On protocol 1 requests carry only a hash, so
-    decisions are cached per peer and hash; `invalidate(peer, None)` clears them all.
+    `ServePolicy::served(req, bytes)` after each answer. The cache key covers the peer, the root
+    (or the hash on protocol 1), the resource and hashes of the credential and of what was
+    presented; invalidating a root also forgets the peer's hash-keyed protocol-1 decisions
+    (section 10). An `Allow` closure converted into options is asked on every request, as in 0.8.
 11. **`ServeOptions`** holds the policy, `accept_protocol_1` (default true), the decision TTL and
     per-peer limits. `ServeRequest::route: Route` (was `path`). The default policy is
     `DenyAll`; `ServeOptions::new(AllowAll)` serves public content.
