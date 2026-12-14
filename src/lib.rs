@@ -17,6 +17,7 @@ pub mod names;
 pub mod node;
 pub mod peers;
 pub mod profile;
+pub mod provide;
 pub mod sealed;
 pub mod shard;
 pub mod stream;
@@ -34,6 +35,7 @@ pub use libp2p::{Multiaddr, PeerId};
 pub use node::{Handler, Message, Node, NodeConfig, RelayLimits, Sighting, Status};
 pub use peers::{DiscoveryMode, PeerHint, decode_peers, encode_peers};
 pub use profile::{Profile, RESERVED_LINK_SCHEME, WEIRDNET};
+pub use provide::{ProvideLimits, ProvideStatus};
 pub use stream::{Incoming, Limits, Path, Stream};
 pub use weirdnet_keys::{Key32, Sealed};
 pub use wss::WssTls;
@@ -104,6 +106,8 @@ mod ingress_tests;
 mod member_tests;
 #[cfg(test)]
 mod names_tests;
+#[cfg(test)]
+mod provide_tests;
 #[cfg(test)]
 mod relay_tests;
 #[cfg(test)]

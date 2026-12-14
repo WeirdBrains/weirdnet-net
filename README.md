@@ -96,7 +96,11 @@ response types, its own storage and its own policy; the crate brings the wire.
   lacks from one or more `Source`s, checking every hash, so a newer version moves only its
   changed chunks and an interrupted fetch picks up where it stopped. `fetch_range` gets only
   the chunks under a byte range and `read_range` reads it. Public content goes in the DHT
-  with `Node::provide(&provider_key(&root))` and is found with `Node::providers`.
+  with `Node::provide(&provider_key(&root))` (or `Node::provide_many` for many roots) and
+  is found with `Node::providers`. A node may provide any number of keys; it announces new
+  ones and republishes old ones a few at a time (`ProvideLimits`: rate, announcements in
+  flight, republish interval, and how many keys it keeps for others), and
+  `Node::provide_status` shows how far it has got.
 - `member` and `join`: lasting membership. A `Membership` (resource, member's user id, a
   role id the application interprets, issued and optional expiry times) is signed by the
   owner's user key; a `MemberRevocation` voids a user's memberships of a resource issued up
