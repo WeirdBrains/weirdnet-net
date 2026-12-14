@@ -26,6 +26,7 @@ many terabytes. The measurements behind it come from the
 16. [API changes and what breaks](#16-api-changes-and-what-breaks)
 17. [Dependents](#17-dependents)
 18. [Implementation order](#18-implementation-order)
+19. [Downstream API review: what 0.9.0 ships](#19-downstream-api-review-2026-12-14-what-090-ships)
 
 ## 1. What was measured
 
@@ -126,10 +127,19 @@ WNCIDX02 | size u64 | chunks u64 | depth u8 | n u32 | n × (size u64, chunks u64
 
 ### Which format a file gets
 
-`IndexFormat::Compat` (the default) writes a `WNCIDX01` index whenever it fits
-`MAX_INDEX`, so every file 0.8 can handle keeps the root it has today, and a 0.8 peer can
-fetch it. Only larger files get a tree. `IndexFormat::Tree` always writes a tree (useful
-for range reads and streaming on big files that old peers don't need).
+`IndexFormat::Compat` (the default) writes a `WNCIDX01` index for files of at most
+`COMPAT_MAX_CHUNKS` = 1,864,134 chunks, so every file 0.8 can handle keeps the root it has
+today and a 0.8 peer can fetch it. Only larger files get a tree. The cutoff is a frozen
+constant of its own, `COMPAT_MAX_INDEX` = 67,108,864 bytes (24 + 36 × 1,864,134 ≤ 2²⁶), not
+`MAX_INDEX`, so the roots Compat produces never change if the accepted index size changes.
+`IndexFormat::Tree` always writes a tree (useful for range reads and streaming on big files
+that old peers don't need).
+
+The tree layout is frozen, because it decides roots: chunks fill leaves of `LEAF_CHUNKS` from
+the left (only the last leaf may be short), leaves group into nodes of `FANOUT` from the left
+(only the last node of each level may be short), and the tree has the smallest depth that
+fits, with at least one interior level (an empty Tree file is a depth-1 node with no
+children). Test vectors pin the roots for small shapes and for the real constants.
 
 ### Wire compatibility
 
@@ -152,6 +162,9 @@ longer a serial step in front of the data. A range fetch needs only the nodes on
 pub const LEAF_CHUNKS: usize = 16_384;
 pub const FANOUT: usize = 16_384;
 pub const MAX_DEPTH: u8 = 4;
+pub const COMPAT_MAX_INDEX: usize = 67_108_864;
+pub const COMPAT_MAX_CHUNKS: u64 = 1_864_134;
+pub fn compat_is_flat(chunks: u64) -> bool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IndexFormat { #[default] Compat, Tree }
@@ -160,30 +173,33 @@ pub enum IndexFormat { #[default] Compat, Tree }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileRef { pub root: Hash, pub size: u64, pub chunks: u64, pub tree: bool }
 
-/// One chunk of a file: where it sits and what it hashes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkRef { pub ordinal: u64, pub offset: u64, pub len: u32, pub hash: Hash }
-
-#[derive(Debug, Clone, Default)]
-pub struct AddOptions { pub format: IndexFormat }
-
-pub fn add_reader_with<R: Read>(store: &dyn ChunkStore, r: R, opts: &AddOptions) -> Result<FileRef>;
+#[non_exhaustive]
+pub struct AddOptions<'a> {
+    pub format: IndexFormat,
+    pub store_chunks: bool,          // default true; false = index only (files kept in place)
+    pub sha256: bool,                // also hash the whole file with SHA-256
+    pub observer: Option<&'a mut (dyn FnMut(&[u8]) + Send)>, // sees every byte once
+}
+pub struct AddReport { pub file: FileRef, pub sha256: Option<[u8; 32]> }
+pub fn add_reader_with<R: Read>(store: &dyn ChunkStore, r: R, opts: AddOptions<'_>) -> Result<AddReport>;
 
 /// Reads a file's index (flat or tree) from a store, a leaf at a time.
-pub struct IndexReader { /* store, top node, leaf cache */ }
-impl IndexReader {
-    pub fn open(store: Arc<dyn ChunkStore>, root: &Hash) -> Result<Self>;
+pub struct IndexReader<'a> { /* store, top node, leaf cache */ }
+impl<'a> IndexReader<'a> {
+    pub fn open(store: &'a dyn ChunkStore, root: &Hash) -> Result<Self>;
     pub fn file(&self) -> FileRef;
     pub fn chunk(&self, ordinal: u64) -> Result<ChunkRef>;
     pub fn chunks(&self) -> impl Iterator<Item = Result<ChunkRef>> + '_;
     pub fn covering(&self, range: std::ops::Range<u64>) -> Result<Vec<ChunkRef>>;
-    /// Index nodes (top, interior, leaves) not yet in the store.
+    /// Index nodes below the top not yet in the store (all, or those a range needs).
     pub fn missing_nodes(&self) -> Result<Vec<Hash>>;
+    pub fn missing_nodes_in(&self, range: std::ops::Range<u64>) -> Result<Vec<Hash>>;
+    pub fn nodes(&self) -> Result<Vec<Hash>>;
 }
 ```
 
 `FileIndex` stays as the leaf (and small-file) type. `add_reader`, `index`,
-`complete`, `write_to` and `read_range` become wrappers over `FileRef` and
+`complete`, `write_to` and `read_range` work on roots through `FileRef` and
 `IndexReader` (section 16).
 
 ## 3. Protocol 2: pipelined, root-scoped requests
@@ -650,3 +666,70 @@ Each step ships on its own with tests and docs.
 8. **0.9.5: multi-signer manifests** (§11).
 
 Steps 4–8 are additive on 0.9 because step 3 carries every signature change.
+
+## 19. Downstream API review (2026-12-14): what 0.9.0 ships
+
+Every signature change lands in 0.9.0, so 0.9.x after it is additive. Items as reviewed,
+with how they are met:
+
+1. **v1 manifests still verify.** `delegates`, `next_delegates`, `sigs` and `sealed` are
+   `serde(default, skip_serializing_if)`, so a v1 manifest serializes to the same bytes as in
+   0.8 and its signature still checks. A test signs with the published 0.8.4 crate and verifies
+   on 0.9; another signs v1 on 0.9 and verifies on 0.8.4. A manifest with a sealed entry or
+   `next_delegates` is v2; 0.8 refuses it (bad signature over a body it reads without those
+   fields), which is the clean failure wanted.
+2. **Room to grow.** `#[non_exhaustive]` with `Default` and constructors on `Manifest`,
+   `ManifestEntry`, `ManifestDraft`, `FetchStats`, `FetchOptions`, `FetchRequest`,
+   `ServeOptions`, `ServeRequest` and `Progress`. `ServeRequest` and `FetchRequest` have
+   constructors but no `Default`: a request needs a peer, and a fetch needs a store (a default
+   store would silently fetch into memory).
+3. **v2 keeps the app-chosen id.** `Manifest::sign_part(user, &draft, &delegates, issued_at)`,
+   `Manifest::assemble(draft, &delegates, sigs, issued_at)`, and `verify_with(&delegates, now)`
+   with the set the application holds in force for that id. There is no genesis record; a
+   manifest names its set by `Delegates::id()` and may carry `next_delegates` for the app to
+   adopt. Revocations in a delegated manifest must come from delegates.
+4. **Frozen cutoff and layout** (§2): `COMPAT_MAX_INDEX` and `COMPAT_MAX_CHUNKS`, with vectors.
+5. **`Fetch` on today's fetcher.** `Fetch::start`, `progress()` (a watch of `Progress`, with
+   `present` for bytes already in the store), `add_source`, `add_root`, `cancel`, `done` and
+   `wait`, returning a typed `FetchError`: `NoSource`, `Denied`, `NoDirectPath`, `Deadline`,
+   `Cancelled`, `Store`, plus `TooLarge`, `Invalid` and `Incomplete`. A root that no source has
+   gives `NoSource` whatever size it is said to be; an index larger than this node accepts
+   (a flat index of a huge file published before 0.9) gives `TooLarge`. `Denied` needs
+   protocol 2: on protocol 1 a refusal looks like not having it.
+6. **Several roots.** `FetchRequest` holds a list of `RootRequest { root, range, resource, sink }`
+   fetched one after another, and `Fetch::add_root` appends while it runs (it returns false
+   once the fetch has finished).
+7. **`IndexReader::open` takes `&dyn ChunkStore`.**
+8. **Adding without storing** (§2 API): `store_chunks`, the byte observer and SHA-256.
+9. **Credentials.** `Hello` (sent once per protocol 2 stream) and `ServeRequest` carry
+   `presented: Vec<Presented>`, an opaque `credential: Vec<u8>` for the application's own
+   scheme, and an optional `resource`; a `RootRequest` (a Want) may name its own resource.
+10. **Decision cache.** `ServeOptions::decision_ttl` (60 s by default, 0 = ask on every request),
+    `Server::invalidate(peer, Some(root) | None)` and `invalidate_all`, and
+    `ServePolicy::served(req, bytes)` after each answer. An `Allow` closure converted into
+    options is asked on every request, as in 0.8. On protocol 1 requests carry only a hash, so
+    decisions are cached per peer and hash; `invalidate(peer, None)` clears them all.
+11. **`ServeOptions`** holds the policy, `accept_protocol_1` (default true), the decision TTL and
+    per-peer limits. `ServeRequest::route: Route` (was `path`). The default policy is
+    `DenyAll`; `ServeOptions::new(AllowAll)` serves public content.
+12. **`RelayUse` in `FetchOptions`**: `Never`, `BulkRelaysOnly` (default), `Listed(Vec<PeerId>)`
+    and `Any`. Until relays state their limits, the default keeps every relay the user
+    configured (they count as bulk-capable), so it never skips one.
+13. **Sealed files (design only, 0.9.x).** A sealed entry (`SealedEntry { scheme, key_epoch,
+    chunk_keys }`) carries the per-chunk key list, encrypted under the resource key of that
+    epoch. Each chunk is encrypted under a key derived from the resource key and the plaintext
+    chunk hash, so equal chunks encrypt equally only within one resource and epoch: a peer
+    without the key learns at most that two chunks of that resource are equal, and nothing
+    across resources. Ciphertext chunks are ordinary chunks (hashed, indexed, fetched and
+    served unchanged), so the root is the root of the ciphertext. Rotating the resource key
+    (a new epoch) re-encrypts and so changes every root; that is the price of not linking
+    epochs. Sealed entries are v2-only, so 0.8 refuses such manifests rather than misreading them.
+14. **`MembershipPolicy::new(profile, resources, may_read)`** takes a root → resources callback
+    (`Resource { id, issuers, revocations }`) and accepts memberships issued by any of the
+    resource's issuers, such as the user ids of its delegate set (`Delegates::user_ids`).
+15. **`HandleCache`** is public: a bounded LRU of open files with positional reads,
+    `invalidate` and `clear`, for stores that keep chunks inside users' files.
+
+Not yet in 0.9.0, additive later: protocol 2 (§3, where `Hello`, `Denied` and
+`accept_protocol_1 = false` take effect), the scheduler and bandwidth caps (§5, §6), the
+remote have-map query (§7) and sealed files (item 13).
