@@ -6,6 +6,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-14
+
 ### Added
 
 - `Node::set_dht_mode` with `DhtMode::{Auto, Server, Client}`, and `Node::dht_server`: a node can serve the DHT without a confirmed public address (a LAN or private DHT).
@@ -193,7 +195,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 - First release, extracted from Muninn: the Weirdnet libp2p node with identities, Kademlia,
   relays, hole punching and request-response protocols.
 
-[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.1...v0.8.2
