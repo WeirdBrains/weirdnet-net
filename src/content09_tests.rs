@@ -497,3 +497,148 @@ fn the_handle_cache_reads_and_forgets() {
     assert!(c.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// --- review fixes before the 0.9 freeze ---
+
+#[test]
+fn dropping_a_fetch_stops_it_and_a_detached_one_finishes() {
+    let (host, me) = (start(), start());
+    let hs = mem();
+    let _srv = content::serve(&host, hs.clone(), ServeOptions::new(content::AllowAll)).unwrap();
+    let big = content::add_bytes(&*hs, &data(16 << 20, 40)).unwrap();
+    let f = Fetch::start(&me, FetchRequest::new(mem()).root(big.root).source(src(&host)));
+    let rx = f.progress();
+    drop(f);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rx.has_changed().is_ok() {
+        assert!(Instant::now() < deadline, "the fetch kept running after its handle was dropped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let small = content::add_bytes(&*hs, &data(500_000, 41)).unwrap();
+    let mine = mem();
+    let f = Fetch::start(&me, FetchRequest::new(mine.clone()).root(small.root).source(src(&host)));
+    let rx = f.progress();
+    f.detach();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rx.borrow().roots_done < 1 {
+        assert!(Instant::now() < deadline, "a detached fetch did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(content::complete(&*mine, &small.root).unwrap());
+}
+
+fn until_finished(f: &Fetch) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f.is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn add_root_is_refused_once_a_fetch_has_ended_in_any_way() {
+    let (host, me) = (start(), start());
+    let hs = mem();
+    let _srv = content::serve(&host, hs.clone(), ServeOptions::new(content::AllowAll)).unwrap();
+    let small = content::add_bytes(&*hs, &data(100_000, 42)).unwrap();
+    // done
+    let f = Fetch::start(&me, FetchRequest::new(mem()).root(small.root).source(src(&host)));
+    until_finished(&f);
+    assert!(!f.add_root(small.root), "after success");
+    f.wait().unwrap();
+    // failed
+    let f = Fetch::start(&me, FetchRequest::new(mem()).root([9u8; 32]));
+    until_finished(&f);
+    assert!(!f.add_root(small.root), "after NoSource");
+    assert_eq!(f.wait().unwrap_err(), FetchError::NoSource { root: [9u8; 32] });
+    let f = Fetch::start(&me, FetchRequest::new(mem()).root([8u8; 32]).source(src(&host)));
+    until_finished(&f);
+    assert!(!f.add_root(small.root), "after another error");
+    assert!(f.wait().is_err());
+    // cancelled
+    let big = content::add_bytes(&*hs, &data(16 << 20, 43)).unwrap();
+    let f = Fetch::start(&me, FetchRequest::new(mem()).root(big.root).source(src(&host)));
+    f.cancel();
+    assert!(!f.add_root(small.root), "after cancel");
+    assert_eq!(f.wait().unwrap_err(), FetchError::Cancelled);
+}
+
+#[test]
+fn invalidating_a_root_denies_a_resume() {
+    let (host, me) = (start(), start());
+    let hs = mem();
+    let f = content::add_bytes(&*hs, &data(1 << 20, 44)).unwrap();
+    let pol = Arc::new(Counting::default());
+    let srv = content::serve(&host, hs.clone(), ServeOptions::new(pol.clone())).unwrap();
+    content::fetch(&me, &[src(&host)], &f.root, mem()).unwrap();
+    // the owner revokes access to this file
+    pol.deny.store(true, Ordering::SeqCst);
+    srv.invalidate(&me.peer_id(), Some(&f.root));
+    // a resume (the index is here, the chunks are not) must be refused
+    let mine = mem();
+    mine.put(&f.root, &hs.get(&f.root).unwrap()).unwrap();
+    let e = content::fetch(&me, &[src(&host)], &f.root, mine.clone()).unwrap_err();
+    assert!(matches!(e, FetchError::Incomplete { .. }), "{e:?}");
+    assert!(!content::complete(&*mine, &f.root).unwrap());
+}
+
+#[test]
+fn a_chunk_of_another_length_than_the_index_says_is_refused() {
+    let (host, me) = (start(), start());
+    let hs = mem();
+    // a malicious index: one chunk said to be 16 bytes whose hash is of 4 bytes
+    let four = b"abcd".to_vec();
+    let h4 = *blake3::hash(&four).as_bytes();
+    let bad = FileIndex { size: 16, chunks: vec![(16, h4)] };
+    let enc = bad.encode();
+    let root = *blake3::hash(&enc).as_bytes();
+    hs.put(&root, &enc).unwrap();
+    hs.put(&h4, &four).unwrap();
+    let _srv = content::serve(&host, hs, ServeOptions::new(content::AllowAll)).unwrap();
+    let mine = mem();
+    let e = content::fetch(&me, &[src(&host)], &root, mine.clone()).unwrap_err();
+    assert!(matches!(&e, FetchError::Invalid(m) if m.contains("16")), "{e:?}");
+    assert!(!mine.has(&h4), "the chunk was kept");
+    let sink = VecSink::default();
+    let e = Fetch::start(&me, FetchRequest::new(mem()).root(RootRequest::new(root).sink(sink.clone())).source(src(&host))).wait();
+    assert!(matches!(e, Err(FetchError::Invalid(_))));
+    assert!(sink.0.lock().unwrap().is_empty(), "the sink got the chunk");
+}
+
+#[test]
+fn relay_use_is_enforced_on_the_connection_used() {
+    use crate::node::RelayLimits;
+    let mem_cfg =
+        |listen: bool| NodeConfig { listen: if listen { vec!["/memory/0".parse().unwrap()] } else { vec![] }, memory: true, ..Default::default() };
+    let relay = Node::<Q, R>::start(
+        &WEIRDNET,
+        Keypair::generate_ed25519(),
+        NodeConfig { relay_server: true, relay_limits: RelayLimits::unlimited(), ..mem_cfg(true) },
+        Arc::new(H),
+    )
+    .unwrap();
+    let raddr: Multiaddr = relay.reachable_addrs().into_iter().find(|a| a.starts_with("/memory/")).unwrap().parse().unwrap();
+    // b has no listener: only the relay's circuit reaches it
+    let b = Node::<Q, R>::start(&WEIRDNET, Keypair::generate_ed25519(), NodeConfig { relays: vec![raddr.clone()], ..mem_cfg(false) }, Arc::new(H))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !b.status().reservations.contains(&relay.peer_id().to_string()) {
+        assert!(Instant::now() < deadline, "no reservation on the relay");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hs = mem();
+    let f = content::add_bytes(&*hs, &data(200_000, 45)).unwrap();
+    let _srv = content::serve(&b, hs, ServeOptions::new(content::AllowAll)).unwrap();
+    let a = Node::<Q, R>::start(&WEIRDNET, Keypair::generate_ed25519(), mem_cfg(false), Arc::new(H)).unwrap();
+    let circuit: Multiaddr = format!("{raddr}/p2p-circuit/p2p/{}", b.peer_id()).parse().unwrap();
+    let go = |s: Source, r: RelayUse| Fetch::start(&a, FetchRequest::new(mem()).root(f.root).source(s).options(FetchOptions::new().relay(r))).wait();
+    // a circuit address with relays off never dials
+    assert_eq!(go(Source::new(b.peer_id()).addrs([circuit.clone()]), RelayUse::Never).unwrap_err(), FetchError::NoDirectPath);
+    // any path: through the relay
+    go(Source::new(b.peer_id()).addrs([circuit]), RelayUse::Any).unwrap();
+    // the connection is now there and relayed: a source without addresses would use it
+    assert_eq!(go(Source::new(b.peer_id()), RelayUse::Never).unwrap_err(), FetchError::NoDirectPath);
+    assert_eq!(go(Source::new(b.peer_id()), RelayUse::Listed(vec![PeerId::random()])).unwrap_err(), FetchError::NoDirectPath);
+    go(Source::new(b.peer_id()), RelayUse::Listed(vec![relay.peer_id()])).unwrap();
+    go(Source::new(b.peer_id()), RelayUse::default()).unwrap();
+}

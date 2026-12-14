@@ -55,6 +55,7 @@ pub enum Requested {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Decision {
     Allow,
     Deny,
@@ -146,11 +147,23 @@ impl ServeRequest {
         self
     }
 
-    /// What the decision is cached under: the root, or the hash for protocol 1.
-    fn key(&self) -> Option<Hash> {
-        self.root.or(match self.what {
-            Requested::Hash(h) | Requested::Node(h) => Some(h),
-            _ => None,
+    /// What the decision is cached under: the peer, the root (or the hash alone on
+    /// protocol 1), the resource, and hashes of the credential and of what was presented, so a
+    /// request that presents more is never answered by a decision made without it.
+    fn key(&self) -> Option<DecisionKey> {
+        let (target, by_hash) = match (self.root, &self.what) {
+            (Some(r), _) => (r, false),
+            (None, Requested::Hash(h) | Requested::Node(h)) => (*h, true),
+            _ => return None,
+        };
+        let presented = serde_json::to_vec(&self.presented).unwrap_or_default();
+        Some(DecisionKey {
+            peer: self.peer,
+            target,
+            by_hash,
+            resource: self.resource.clone(),
+            credential: *blake3::hash(&self.credential).as_bytes(),
+            presented: *blake3::hash(&presented).as_bytes(),
         })
     }
 }
@@ -190,7 +203,7 @@ impl ServePolicy for DenyAll {
 impl ServePolicy for Allow {
     fn decide(&self, req: &ServeRequest) -> Decision {
         match req.key() {
-            Some(h) => self(&req.peer, &h).into(),
+            Some(k) => self(&req.peer, &k.target).into(),
             None => Decision::Deny,
         }
     }
@@ -265,7 +278,18 @@ impl From<Allow> for ServeOptions {
     }
 }
 
-type Decisions = Mutex<HashMap<(PeerId, Hash), (Decision, Instant)>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DecisionKey {
+    peer: PeerId,
+    /// The root, or (`by_hash`) a chunk or node hash from a protocol-1 request.
+    target: Hash,
+    by_hash: bool,
+    resource: Option<String>,
+    credential: Hash,
+    presented: Hash,
+}
+
+type Decisions = Mutex<HashMap<DecisionKey, (Decision, Instant)>>;
 
 struct Shared {
     store: Arc<dyn ChunkStore>,
@@ -276,7 +300,7 @@ struct Shared {
 impl Shared {
     fn decide(&self, req: &ServeRequest) -> Decision {
         let ttl = self.opts.decision_ttl;
-        let key = req.key().map(|h| (req.peer, h));
+        let key = req.key();
         if !ttl.is_zero()
             && let Some(k) = &key
             && let Some((d, at)) = self.decisions.lock().unwrap_or_else(|e| e.into_inner()).get(k)
@@ -311,14 +335,14 @@ impl Drop for Server {
 }
 
 impl Server {
-    /// Forget cached decisions for `peer`: for `root`, or all of them (`None`).
+    /// Forget cached decisions for `peer`: for `root`, or all of them (`None`). Protocol-1
+    /// requests name only a chunk's hash, not its file, so invalidating a root also forgets
+    /// every hash-keyed decision for the peer.
     pub fn invalidate(&self, peer: &PeerId, root: Option<&Hash>) {
         let mut m = self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner());
         match root {
-            Some(r) => {
-                m.remove(&(*peer, *r));
-            }
-            None => m.retain(|(p, _), _| p != peer),
+            Some(r) => m.retain(|k, _| k.peer != *peer || (!k.by_hash && k.target != *r)),
+            None => m.retain(|k, _| k.peer != *peer),
         }
     }
 
@@ -450,5 +474,35 @@ impl ServePolicy for MembershipPolicy {
             .filter(|r| req.resource.as_ref().is_none_or(|want| *want == r.id))
             .any(|r| req.presented.iter().any(|p| self.admits(req, r, p, now)));
         ok.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::MemoryStore;
+
+    struct NeedsCredential;
+    impl ServePolicy for NeedsCredential {
+        fn decide(&self, req: &ServeRequest) -> Decision {
+            (req.credential == b"ok" && req.resource.as_deref() != Some("closed")).into()
+        }
+    }
+
+    #[test]
+    fn a_credential_is_never_shadowed_by_an_earlier_deny() {
+        let sh = Shared { store: Arc::new(MemoryStore::default()), opts: ServeOptions::new(NeedsCredential), decisions: Mutex::new(HashMap::new()) };
+        let peer = PeerId::random();
+        let bare = ServeRequest::new(peer, Requested::Hash([1; 32]));
+        assert_eq!(sh.decide(&bare), Decision::Deny);
+        let with = bare.clone().with_hello(&Hello::new().credential(b"ok".to_vec()));
+        assert_eq!(sh.decide(&with), Decision::Allow, "an earlier deny without the credential answered");
+        assert_eq!(sh.decide(&bare), Decision::Deny, "an allow with the credential answered");
+        let wrong = bare.clone().with_hello(&Hello::new().credential(b"no".to_vec()));
+        assert_eq!(sh.decide(&wrong), Decision::Deny);
+        assert_eq!(sh.decide(&with.clone().with_resource("closed")), Decision::Deny, "the resource is part of the key");
+        let rooted = ServeRequest::new(peer, Requested::Index).with_root([2; 32]).with_hello(&Hello::new().credential(b"ok".to_vec()));
+        assert_eq!(sh.decide(&rooted), Decision::Allow);
+        assert_eq!(sh.decisions.lock().unwrap().len(), 5);
     }
 }

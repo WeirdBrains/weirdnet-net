@@ -38,6 +38,7 @@ pub const COMPAT_MAX_CHUNKS: u64 = 1_864_134;
 
 /// Which index a file gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum IndexFormat {
     /// Flat up to [`COMPAT_MAX_CHUNKS`] chunks (the roots earlier releases make), a tree past it.
     #[default]
@@ -48,6 +49,7 @@ pub enum IndexFormat {
 
 /// A stored file: its root, size and chunk count, whatever the index format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileRef {
     pub root: Hash,
     pub size: u64,

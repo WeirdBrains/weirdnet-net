@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 /// One chunk of a file: where it sits and what it hashes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ChunkRef {
     /// Its position among the file's chunks (0 first).
     pub ordinal: u64,
@@ -18,9 +19,22 @@ pub struct ChunkRef {
 
 /// A chunk of a known file: the file's root and the chunk's place in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ChunkAt {
     pub root: Hash,
     pub chunk: ChunkRef,
+}
+
+impl ChunkRef {
+    pub fn new(ordinal: u64, offset: u64, len: u32, hash: Hash) -> Self {
+        ChunkRef { ordinal, offset, len, hash }
+    }
+}
+
+impl ChunkAt {
+    pub fn new(root: Hash, chunk: ChunkRef) -> Self {
+        ChunkAt { root, chunk }
+    }
 }
 
 /// Which of a file's chunks a store has, one bit per chunk ordinal.
@@ -94,6 +108,12 @@ impl HaveMap {
     }
 }
 
+/// Where chunks and index nodes are kept.
+///
+/// A store that wraps another (a cache, a meter, an `Arc` newtype) must forward
+/// [`put_at`](Self::put_at), [`get_at`](Self::get_at) and [`have_map`](Self::have_map) as
+/// well as the required methods: the defaults go by hash, so a wrapper that leaves them out
+/// silently turns a placed store into a hash-keyed one (and loses its have-map).
 pub trait ChunkStore: Send + Sync + 'static {
     fn get(&self, h: &Hash) -> Option<Vec<u8>>;
     /// Keep `bytes` under `h` (the caller has checked `h` is their hash).

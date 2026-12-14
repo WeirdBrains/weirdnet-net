@@ -214,7 +214,7 @@ fn client(args: &[String]) -> i32 {
     let moves = stream.moves();
     let mut f = content::fetch(
         &n,
-        &[Source { peer, addrs: addrs.clone() }],
+        &[Source::new(peer).addrs(addrs.clone())],
         &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root,
         Arc::new(MemoryStore::default()),
     );
@@ -222,7 +222,7 @@ fn client(args: &[String]) -> i32 {
         std::thread::sleep(Duration::from_secs(1));
         f = content::fetch(
             &n,
-            &[Source { peer, addrs }],
+            &[Source::new(peer).addrs(addrs)],
             &content::add_bytes(&MemoryStore::default(), &file()).unwrap().root,
             Arc::new(MemoryStore::default()),
         );

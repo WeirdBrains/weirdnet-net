@@ -14,6 +14,7 @@ All notable changes to weirdnet-net are listed here. The format follows
 - `ServePolicy` (`decide`, `served`), `AllowAll`, `DenyAll`, `MembershipPolicy` and `Resource`, `ServeOptions` (policy, `decision_ttl`, `accept_protocol_1`, per-peer limits), `ServeRequest`, `Requested`, `Route`, `Decision`, `Hello` (memberships, an opaque credential, a resource), and `Server::invalidate`, `invalidate_all` and `options`.
 - v2 manifests signed by k of n delegates: `Delegates`, `ManifestSig`, `Manifest::sign_part`, `assemble` and `verify_with`, `next_delegates`, and `SealedEntry` on `ManifestEntry`. The manifest id stays the one the application chose.
 - `HandleCache`: the bounded set of open files a file-backed store reads from, now public.
+- Review fixes before the 0.9 freeze: \`Decision\`, \`Source\`, \`FileRef\`, \`ChunkRef\`, \`ChunkAt\`, \`IndexFormat\`, \`Delegates\` and \`ManifestSig\` are \`#[non_exhaustive]\` (with \`Source::new(peer).addrs(..)\`, \`ChunkRef::new\`, \`ChunkAt::new\` and \`ManifestSig::new\`); dropping a \`Fetch\` stops it (\`Fetch::detach\` lets it finish, \`Fetch::is_finished\` says whether it has); \`Stream::relay\` names the relay a stream goes through.
 
 ### Changed
 
@@ -21,6 +22,13 @@ All notable changes to weirdnet-net are listed here. The format follows
 - Breaking: `fetch`, `fetch_async`, `fetch_range` and `fetch_range_async` return `FileRef` and `FetchError` (it converts into `NetError`).
 - Breaking: `serve` takes `impl Into<ServeOptions>`; an `Allow` closure converts (asked on every request, as before), and `ServeOptions::allow` wraps a closure. The default options deny everything.
 - Breaking: `Manifest`, `ManifestEntry`, `ManifestDraft`, `FetchStats` and the new option and request types are `#[non_exhaustive]` with constructors; `Manifest` and `ManifestEntry` gain fields that v1 manifests leave out, so v1 manifests keep their bytes and signatures.
+
+### Fixed
+
+- A fetch refuses a chunk whose length differs from the length the index states, before storing it (\`FetchError::Invalid\`), so a malicious index can't make a placed store write past a chunk.
+- \`RelayUse::Never\` and \`Listed\` are enforced on the connection a stream actually opened on (and after it moves), including for sources with no addresses.
+- \`Fetch::add_root\` returns \`false\` once the fetch has ended in any way, not only after success.
+- \`Server::invalidate(peer, Some(root))\` also forgets the peer's protocol-1 (hash-keyed) decisions, so a resume after access was revoked is refused; the decision cache key covers the resource and hashes of the credential and of what was presented, so a credential is never answered by an earlier decision made without it.
 
 ## [0.8.5] - 2026-12-14
 

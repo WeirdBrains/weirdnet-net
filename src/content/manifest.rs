@@ -109,6 +109,7 @@ impl ManifestDraft {
 
 /// A k-of-n set of user keys that signs a manifest id's versions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Delegates {
     /// How many of the keys must sign.
     pub threshold: u8,
@@ -160,10 +161,17 @@ impl Delegates {
 
 /// One delegate's signature over a v2 manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ManifestSig {
     /// The delegate's user public key (protobuf encoding).
     pub key: Vec<u8>,
     pub sig: Vec<u8>,
+}
+
+impl ManifestSig {
+    pub fn new(key: Vec<u8>, sig: Vec<u8>) -> Self {
+        ManifestSig { key, sig }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

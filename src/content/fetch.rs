@@ -10,7 +10,7 @@ use super::{CONTENT_PROTOCOL, ChunkAt, ChunkRef, ChunkStore, FileRef, Hash, Have
 use crate::addr::circuit_relay;
 use crate::error::NetError;
 use crate::node::{Message, Node, Opener};
-use crate::stream::{Limits, Stream};
+use crate::stream::{Limits, Path, Stream};
 use futures::{AsyncReadExt as AR, AsyncWriteExt as AW};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
@@ -25,10 +25,24 @@ const BATCH: usize = 16;
 
 /// A peer to fetch from.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Source {
     pub peer: PeerId,
     /// Where to reach it (empty: already connected, or known to the node).
     pub addrs: Vec<Multiaddr>,
+}
+
+impl Source {
+    /// A source with no addresses (already connected, or known to the node).
+    pub fn new(peer: PeerId) -> Self {
+        Source { peer, addrs: vec![] }
+    }
+
+    /// Where to reach it.
+    pub fn addrs(mut self, addrs: impl IntoIterator<Item = Multiaddr>) -> Self {
+        self.addrs = addrs.into_iter().collect();
+        self
+    }
 }
 
 impl From<PeerId> for Source {
@@ -301,11 +315,22 @@ struct Ctl {
     cancelled: AtomicBool,
 }
 
-/// A running fetch.
+/// A running fetch. Dropping it stops the fetch (as dropping the future of
+/// [`fetch_async`] did in 0.8); keep the handle for as long as the fetch should run, or call
+/// [`detach`](Self::detach) to let it finish on its own.
 pub struct Fetch {
     progress: watch::Receiver<Progress>,
     ctl: Arc<Ctl>,
-    task: tokio::task::JoinHandle<Result<FetchStats, FetchError>>,
+    task: Option<tokio::task::JoinHandle<Result<FetchStats, FetchError>>>,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            self.ctl.roots.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+            t.abort();
+        }
+    }
 }
 
 impl Fetch {
@@ -316,7 +341,7 @@ impl Fetch {
         let ctl = Arc::new(Ctl { roots: Mutex::new((roots.into(), false)), sources: Mutex::new(sources), cancelled: AtomicBool::new(false) });
         let open = node.opener(CONTENT_PROTOCOL, Limits::default());
         let task = node.runtime().spawn(drive(open, ctl.clone(), store, options, Arc::new(Meter { tx, started: Instant::now() })));
-        Fetch { progress: rx, ctl, task }
+        Fetch { progress: rx, ctl, task: Some(task) }
     }
 
     pub fn progress(&self) -> watch::Receiver<Progress> {
@@ -328,7 +353,8 @@ impl Fetch {
         self.ctl.sources.lock().unwrap_or_else(|e| e.into_inner()).push(src);
     }
 
-    /// Another file, fetched after those already asked for; `false` if the fetch has ended.
+    /// Another file, fetched after those already asked for; `false` once the fetch has ended
+    /// in any way (done, failed or cancelled).
     pub fn add_root(&self, r: impl Into<RootRequest>) -> bool {
         let mut q = self.ctl.roots.lock().unwrap_or_else(|e| e.into_inner());
         if q.1 {
@@ -341,11 +367,26 @@ impl Fetch {
     /// Stop; [`done`](Self::done) returns [`FetchError::Cancelled`]. Chunks already stored stay.
     pub fn cancel(&self) {
         self.ctl.cancelled.store(true, Ordering::SeqCst);
-        self.task.abort();
+        self.ctl.roots.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        if let Some(t) = &self.task {
+            t.abort();
+        }
     }
 
-    pub async fn done(self) -> Result<FetchStats, FetchError> {
-        match self.task.await {
+    /// Whether the fetch has ended.
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Let the fetch run to its end without the handle (its result is dropped; watch
+    /// [`progress`](Self::progress) first to follow it).
+    pub fn detach(mut self) {
+        drop(self.task.take());
+    }
+
+    pub async fn done(mut self) -> Result<FetchStats, FetchError> {
+        let Some(t) = self.task.take() else { return Err(FetchError::Cancelled) };
+        match t.await {
             Ok(r) => r,
             Err(_) => Err(FetchError::Cancelled),
         }
@@ -429,7 +470,7 @@ async fn drive(open: Opener, ctl: Arc<Ctl>, store: Arc<dyn ChunkStore>, opts: Fe
             let sources = allowed(ctl.sources.lock().unwrap_or_else(|e| e.into_inner()).clone(), &opts.relay)?;
             let roots_now = ctl.roots.lock().map(|q| q.0.len()).unwrap_or(0);
             meter.update(|p| p.roots = p.roots.max(p.roots_done + 1 + roots_now));
-            let f = fetch_root(&open, &sources, &store, job, &mut stats, &meter).await?;
+            let f = fetch_root(&open, &sources, &store, job, &mut stats, &meter, &opts.relay).await?;
             stats.files.push(f);
             meter.update(|p| p.roots_done += 1);
         }
@@ -439,6 +480,7 @@ async fn drive(open: Opener, ctl: Arc<Ctl>, store: Arc<dyn ChunkStore>, opts: Fe
         Some(d) => tokio::time::timeout_at(d.into(), all).await.unwrap_or(Err(FetchError::Deadline)),
         None => all.await,
     };
+    ctl.roots.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
     if ctl.cancelled.load(Ordering::SeqCst) { Err(FetchError::Cancelled) } else { r }
 }
 
@@ -455,6 +497,12 @@ struct Work {
     stats: FetchStats,
     too_large: Option<(Hash, u64, u64)>,
     store_err: Option<String>,
+    /// What arrived contradicts the index (a chunk of another length than it states).
+    invalid: Option<String>,
+    /// Sources reached only over a path [`RelayUse`] doesn't allow, and those reached over
+    /// one it does.
+    wrong_path: usize,
+    right_path: usize,
 }
 
 impl Work {
@@ -462,8 +510,14 @@ impl Work {
         if let Some(e) = &self.store_err {
             return FetchError::Store(e.clone());
         }
+        if let Some(e) = &self.invalid {
+            return FetchError::Invalid(e.clone());
+        }
         if let Some((hash, len, max)) = self.too_large {
             return FetchError::TooLarge { hash, len, max };
+        }
+        if self.wrong_path > 0 && self.right_path == 0 {
+            return FetchError::NoDirectPath;
         }
         if !store.has(&root) {
             return FetchError::NoSource { root };
@@ -479,6 +533,7 @@ struct Run<'a> {
     store: &'a Arc<dyn ChunkStore>,
     work: &'a Arc<Mutex<Work>>,
     meter: &'a Arc<Meter>,
+    relay: &'a RelayUse,
 }
 
 async fn fetch_root(
@@ -488,13 +543,14 @@ async fn fetch_root(
     mut job: RootRequest,
     total: &mut FetchStats,
     meter: &Arc<Meter>,
+    relay: &RelayUse,
 ) -> Result<FileRef, FetchError> {
     let root = job.root;
     if sources.is_empty() && !store.has(&root) {
         return Err(FetchError::NoSource { root });
     }
     let work = Arc::new(Mutex::new(Work::default()));
-    let run = Run { open, sources, store, work: &work, meter };
+    let run = Run { open, sources, store, work: &work, meter, relay };
     let none = Arc::new(Places::new());
     let no_sink: Sink = Arc::new(Mutex::new(None));
     // the top index node first, then the tree's nodes level by level (each under 1 MiB)
@@ -559,7 +615,7 @@ async fn fetch_root(
         run.go(missing.clone(), MAX_CHUNK_ACCEPTED, &Arc::new(places), &sink).await;
     }
     let w = work.lock().unwrap_or_else(|e| e.into_inner());
-    if w.store_err.is_some() || !w.failed.is_empty() || !w.queue.is_empty() {
+    if w.store_err.is_some() || w.invalid.is_some() || !w.failed.is_empty() || !w.queue.is_empty() {
         return Err(w.error(root, &missing, &**store));
     }
     if in_order && let Some(s) = sink.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -587,7 +643,19 @@ impl Run<'_> {
         }
         let n = self.sources.len();
         let workers = self.sources.iter().enumerate().map(|(i, src)| {
-            worker(i, n, self.open.clone(), src.clone(), self.store.clone(), self.work.clone(), max, places.clone(), sink.clone(), self.meter.clone())
+            worker(
+                i,
+                n,
+                self.open.clone(),
+                src.clone(),
+                self.store.clone(),
+                self.work.clone(),
+                max,
+                places.clone(),
+                sink.clone(),
+                self.meter.clone(),
+                self.relay.clone(),
+            )
         });
         futures::future::join_all(workers).await;
     }
@@ -605,6 +673,7 @@ async fn worker(
     places: Arc<Places>,
     sink: Sink,
     meter: Arc<Meter>,
+    relay: RelayUse,
 ) {
     let mut stream: Option<Stream> = None;
     let mut first: Option<Instant> = None;
@@ -638,7 +707,16 @@ async fn worker(
         if stream.is_none() {
             meter.source(src.peer, |_| {});
             match open(src.peer, src.addrs.clone()).await {
+                Ok(s) if !path_allowed(&s, &relay) => {
+                    tracing::debug!("content: {} is reachable only over a path the fetch may not use", src.peer);
+                    meter.source(src.peer, |p| p.state = SourceState::Failed);
+                    work.lock().unwrap_or_else(|e| e.into_inner()).wrong_path += 1;
+                    give_back(&work, me, n, batch, &[]);
+                    mark_all(&work, me, n);
+                    return;
+                }
                 Ok(s) => {
+                    work.lock().unwrap_or_else(|e| e.into_inner()).right_path += 1;
                     let route = Route::from(s.path());
                     meter.source(src.peer, |p| {
                         p.state = SourceState::Active;
@@ -657,12 +735,27 @@ async fn worker(
             }
         }
         let s = stream.as_mut().expect("opened");
+        if !path_allowed(s, &relay) {
+            // the stream moved to a path the fetch may not use
+            tracing::debug!("content: {} moved to a path the fetch may not use", src.peer);
+            meter.source(src.peer, |p| p.state = SourceState::Failed);
+            give_back(&work, me, n, batch, &[]);
+            mark_all(&work, me, n);
+            return;
+        }
         match ask(s, &batch, max).await {
             Ok(got) => {
                 let mut ok = vec![];
                 for (h, b) in batch.iter().zip(got) {
                     let Some(b) = b else { continue };
                     if *blake3::hash(&b).as_bytes() != *h {
+                        continue;
+                    }
+                    // the bytes are the hash's, so a length the index disagrees with means the
+                    // index lies: keep nothing (a placed store would write past the chunk)
+                    if let Some(at) = places.get(h).and_then(|v| v.iter().find(|at| at.chunk.len as usize != b.len())) {
+                        work.lock().unwrap_or_else(|e| e.into_inner()).invalid =
+                            Some(format!("chunk {} is {} bytes; the index says {}", hex(h), b.len(), at.chunk.len));
                         continue;
                     }
                     if let Err(e) = tokio::task::block_in_place(|| keep(&*store, &places, &sink, h, &b)) {
@@ -704,6 +797,15 @@ async fn worker(
                 return;
             }
         }
+    }
+}
+
+/// Whether the stream's current path is one `relay` allows.
+fn path_allowed(s: &Stream, relay: &RelayUse) -> bool {
+    match relay {
+        RelayUse::Never => s.path() == Path::Direct,
+        RelayUse::Listed(ok) => s.path() == Path::Direct || s.relay().is_some_and(|r| ok.contains(&r)),
+        _ => true,
     }
 }
 

@@ -78,6 +78,8 @@ impl From<io::Error> for OpenError {
 struct Conn {
     peer: PeerId,
     relayed: bool,
+    /// The relay a relayed connection goes through.
+    relay: Option<PeerId>,
     since: Instant,
 }
 
@@ -160,6 +162,10 @@ fn relayed(addrs: &[&Multiaddr]) -> bool {
     addrs.iter().any(|a| a.iter().any(|p| p == Protocol::P2pCircuit))
 }
 
+fn relay_of(addrs: &[&Multiaddr]) -> Option<PeerId> {
+    addrs.iter().find_map(|a| crate::addr::circuit_relay(a).map(|(r, _)| r))
+}
+
 /// The network behaviour; [`Control`] opens and accepts its streams.
 pub(crate) struct Behaviour {
     shared: Arc<Mutex<Shared>>,
@@ -185,10 +191,11 @@ impl Behaviour {
         Control { shared: self.shared.clone() }
     }
 
-    fn handler(&self, peer: PeerId, conn: ConnectionId, relayed: bool) -> Handler {
+    fn handler(&self, peer: PeerId, conn: ConnectionId, addrs: &[&Multiaddr]) -> Handler {
+        let (relayed, relay) = (relayed(addrs), relay_of(addrs));
         let mut s = lock(&self.shared);
         let receiver = s.receiver(peer, conn);
-        s.connections.insert(conn, Conn { peer, relayed, since: Instant::now() });
+        s.connections.insert(conn, Conn { peer, relayed, relay, since: Instant::now() });
         Handler { remote: peer, conn, relayed, shared: self.shared.clone(), receiver, pending: None }
     }
 }
@@ -204,7 +211,7 @@ impl NetworkBehaviour for Behaviour {
         local: &Multiaddr,
         remote: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(self.handler(peer, conn, relayed(&[local, remote])))
+        Ok(self.handler(peer, conn, &[local, remote]))
     }
 
     fn handle_established_outbound_connection(
@@ -215,7 +222,7 @@ impl NetworkBehaviour for Behaviour {
         _: Endpoint,
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(self.handler(peer, conn, relayed(&[addr])))
+        Ok(self.handler(peer, conn, &[addr]))
     }
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
@@ -286,6 +293,11 @@ impl Control {
         let (tx, rx) = mpsc::unbounded();
         lock(&self.shared).watchers.push(tx);
         rx
+    }
+
+    /// The relay connection `conn` goes through (`None`: direct, or gone).
+    pub(crate) fn relay_of(&self, conn: ConnectionId) -> Option<PeerId> {
+        lock(&self.shared).connections.get(&conn).and_then(|c| c.relay)
     }
 
     pub(crate) fn has_direct(&self, peer: PeerId) -> bool {

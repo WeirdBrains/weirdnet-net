@@ -185,6 +185,7 @@ type Chunk = Result<Vec<u8>, String>;
 #[derive(Default)]
 struct Info {
     relayed: AtomicBool,
+    relay: Mutex<Option<PeerId>>,
     moves: AtomicU32,
 }
 
@@ -222,6 +223,11 @@ impl Stream {
     /// The kind of connection the stream is on now.
     pub fn path(&self) -> Path {
         if self.info.relayed.load(Ordering::Relaxed) { Path::Relayed } else { Path::Direct }
+    }
+
+    /// The relay the stream goes through right now (`None` on a direct path).
+    pub fn relay(&self) -> Option<PeerId> {
+        *self.info.relay.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// How many times the stream has moved to another connection.
@@ -415,6 +421,7 @@ pub(crate) async fn open(control: Control, peer: PeerId, protocol: StreamProtoco
     let watch = control.watch();
     let (sub, relayed, conn, _) = handshake(&control, peer, &protocol, id, false, 0, &limits).await?;
     let (s, ends, info) = app_side(peer, &protocol, &limits, relayed);
+    *info.relay.lock().unwrap_or_else(|e| e.into_inner()) = control.relay_of(conn);
     let d = Driver::new(peer, protocol, id, true, limits, control, ends, info, watch, None);
     tokio::spawn(d.run(sub, relayed, conn));
     Ok(s)
@@ -653,6 +660,7 @@ impl Driver {
         self.relayed = relayed;
         self.conn = Some(conn);
         self.info.relayed.store(relayed, Ordering::Relaxed);
+        *self.info.relay.lock().unwrap_or_else(|e| e.into_inner()) = self.control.relay_of(conn);
         self.on_ack(peer_recv);
         self.sent = self.acked;
         self.fin_sent = None;
