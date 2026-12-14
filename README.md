@@ -55,7 +55,11 @@ response types, its own storage and its own policy; the crate brings the wire.
   `examples/app_call.rs` serves and calls an app over TCP.
 - `events`: what the node is doing. `Node::events()` is a stream (or `next_timeout`) of
   listeners, external addresses, connections with their path, relay reservations made and
-  lost, and the NAT verdict; `Node::watch_status()` waits for the `Status` to change. Apps
+  lost, and the NAT verdict; `Node::watch_status()` waits for the `Status` to change. A relay
+  server with no external address can't hand out usable reservations: without
+  `NodeConfig::external` it takes an address two or more peers see it at over direct
+  connections on its listen port, `Status::relay_advertising()` says whether it has one, and
+  `Event::RelayNotAdvertising` says why not. Apps
   call `Node::pause` and `Node::resume` as they go to the background and back, and
   `Node::network_changed` when the device changes networks. Lost reservations are asked for
   again with backoff. `request_async`, `connect_async` and `dial_async` suit async callers on
@@ -100,7 +104,13 @@ response types, its own storage and its own policy; the crate brings the wire.
   is found with `Node::providers`. A node may provide any number of keys; it announces new
   ones and republishes old ones a few at a time (`ProvideLimits`: rate, announcements in
   flight, republish interval, and how many keys it keeps for others), and
-  `Node::provide_status` shows how far it has got.
+  `Node::provide_status` shows how far it has got. `Node::set_dht_mode(DhtMode::Server)` makes
+  a node serve the DHT without a public address, for a DHT on a LAN or a private network.
+  Stores that keep files whole can implement `ChunkStore::get_at`, `put_at` and
+  `have_map` (chunks by their place in a file, and which are here); fetches use them, and the
+  defaults go by hash. Chunking runs at about 1 GiB/s per core, with the same boundaries
+  (so the same roots) as every earlier release. `Protocol` (libp2p's multiaddr parts) is
+  re-exported next to `Multiaddr`.
 - `member` and `join`: lasting membership. A `Membership` (resource, member's user id, a
   role id the application interprets, issued and optional expiry times) is signed by the
   owner's user key; a `MemberRevocation` voids a user's memberships of a resource issued up

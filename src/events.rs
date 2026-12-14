@@ -47,6 +47,12 @@ pub enum Event {
     ReservationLost {
         relay: PeerId,
     },
+    /// This node relays for others but has no external address, so reservations it grants
+    /// carry no address and clients refuse them; `reason` says what would give it one. Sent
+    /// once some seconds after start and again whenever the last external address goes.
+    RelayNotAdvertising {
+        reason: String,
+    },
     /// AutoNAT's verdict: `public`, `private` or `unknown`.
     Nat(String),
     Paused,

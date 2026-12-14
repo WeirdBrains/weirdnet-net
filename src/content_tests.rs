@@ -1,6 +1,6 @@
 //! Content: chunking that survives edits, indexes, manifests, and fetching over the
 //! in-memory transport from one and several peers, by delta, by range and after interruption.
-use crate::content::{self, ChunkStore, DirStore, FileIndex, Manifest, ManifestDraft, ManifestEntry, MemoryStore, Source};
+use crate::content::{self, ChunkAt, ChunkStore, DirStore, FileIndex, HaveMap, Manifest, ManifestDraft, ManifestEntry, MemoryStore, Source};
 use crate::node::{Handler, Node, NodeConfig};
 use crate::{Keypair, Multiaddr, PeerId, WEIRDNET};
 use serde::{Deserialize, Serialize};
@@ -241,4 +241,122 @@ fn the_server_refuses_what_allow_refuses() {
     let mp = me.peer_id();
     let _srv = content::serve(&host, hs, Arc::new(move |p, _| *p != mp)).unwrap();
     assert!(content::fetch(&me, &[src(&host)], &i.root(), Arc::new(MemoryStore::default())).is_err());
+}
+
+/// A store that keeps chunks by place: it records `put_at`/`get_at` calls and keeps a
+/// have-map per root, which fetches must trust over `has`.
+#[derive(Default)]
+struct Placed {
+    inner: MemoryStore,
+    puts_at: std::sync::Mutex<Vec<ChunkAt>>,
+    plain_puts: std::sync::Mutex<Vec<[u8; 32]>>,
+    gets_at: std::sync::atomic::AtomicU64,
+    have: std::sync::Mutex<std::collections::HashMap<[u8; 32], HaveMap>>,
+}
+
+impl ChunkStore for Placed {
+    fn get(&self, h: &[u8; 32]) -> Option<Vec<u8>> {
+        self.inner.get(h)
+    }
+    fn put(&self, h: &[u8; 32], bytes: &[u8]) -> std::io::Result<()> {
+        self.plain_puts.lock().unwrap().push(*h);
+        self.inner.put(h, bytes)
+    }
+    fn has(&self, h: &[u8; 32]) -> bool {
+        self.inner.has(h)
+    }
+    fn get_at(&self, at: &ChunkAt) -> Option<Vec<u8>> {
+        self.gets_at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.get(&at.chunk.hash)
+    }
+    fn put_at(&self, at: &ChunkAt, bytes: &[u8]) -> std::io::Result<()> {
+        self.puts_at.lock().unwrap().push(*at);
+        if let Some(m) = self.have.lock().unwrap().get_mut(&at.root) {
+            m.set(at.chunk.ordinal, true);
+        }
+        self.inner.put(&at.chunk.hash, bytes)
+    }
+    fn have_map(&self, root: &[u8; 32]) -> Option<HaveMap> {
+        self.have.lock().unwrap().get(root).cloned()
+    }
+}
+
+#[test]
+fn fetched_chunks_go_to_their_place_and_the_index_by_hash() {
+    let (a, b) = (start(), start());
+    let sa = Arc::new(MemoryStore::default());
+    let file = data(2 << 20, 31);
+    let idx = content::add_bytes(&*sa, &file).unwrap();
+    let _srv = content::serve(&a, sa, everyone()).unwrap();
+    let placed = Arc::new(Placed::default());
+    let (got, stats) = content::fetch(&b, &[src(&a)], &idx.root(), placed.clone()).unwrap();
+    assert_eq!(got, idx);
+    assert_eq!(stats.chunks, idx.chunks.len() as u64 + 1);
+    // the index went through put (never put_at); every chunk through put_at, at its place
+    assert_eq!(*placed.plain_puts.lock().unwrap(), vec![idx.root()]);
+    let mut at = placed.puts_at.lock().unwrap().clone();
+    at.sort_by_key(|c| c.chunk.ordinal);
+    assert_eq!(at, idx.chunk_refs().map(|chunk| ChunkAt { root: idx.root(), chunk }).collect::<Vec<_>>());
+    // reading the file back goes by place too
+    let mut out = vec![];
+    content::write_to(&*placed, &idx, &mut out).unwrap();
+    assert_eq!(out, file);
+    assert_eq!(placed.gets_at.load(std::sync::atomic::Ordering::Relaxed), idx.chunks.len() as u64);
+    let r = content::read_range(&*placed, &idx, 100_000, 50_000).unwrap();
+    assert_eq!(r, file[100_000..150_000]);
+}
+
+#[test]
+fn fetches_trust_the_have_map_over_has() {
+    let (a, b) = (start(), start());
+    let sa = Arc::new(MemoryStore::default());
+    let file = data(2 << 20, 32);
+    let idx = content::add_bytes(&*sa, &file).unwrap();
+    let _srv = content::serve(&a, sa, everyone()).unwrap();
+    // every chunk and the index are in the store, but its have-map lists only the first half
+    let placed = Arc::new(Placed::default());
+    content::add_bytes(&placed.inner, &file).unwrap();
+    let n = idx.chunks.len() as u64;
+    let mut have = HaveMap::new(n);
+    for i in 0..n / 2 {
+        have.set(i, true);
+    }
+    placed.have.lock().unwrap().insert(idx.root(), have);
+    assert!(!content::complete(&*placed, &idx));
+    let (_, stats) = content::fetch(&b, &[src(&a)], &idx.root(), placed.clone()).unwrap();
+    assert_eq!(stats.chunks, n - n / 2, "only the chunks the map lacks, and not the index");
+    assert!(placed.plain_puts.lock().unwrap().is_empty());
+    assert!(content::complete(&*placed, &idx));
+    assert!(placed.puts_at.lock().unwrap().iter().all(|c| c.chunk.ordinal >= n / 2));
+}
+
+#[test]
+fn have_maps_count_set_and_round_trip() {
+    let mut m = HaveMap::new(13);
+    assert_eq!((m.len(), m.count(), m.as_bytes().len()), (13, 0, 2));
+    m.set(0, true);
+    m.set(12, true);
+    m.set(13, true); // past the end: ignored
+    assert!(m.has(0) && m.has(12) && !m.has(13) && !m.has(5));
+    assert_eq!(m.count(), 2);
+    let back = HaveMap::from_bytes(13, &[0xff, 0xff]).unwrap();
+    assert_eq!(back.count(), 13, "bits past the end are dropped");
+    assert!(back.is_complete());
+    assert_eq!(HaveMap::from_bytes(13, m.as_bytes()).unwrap(), m);
+    assert!(HaveMap::from_bytes(17, &[0, 0]).is_none());
+    m.set(0, false);
+    assert!(!m.has(0));
+    assert!(HaveMap::new(0).is_empty() && HaveMap::new(0).is_complete());
+}
+
+#[test]
+fn stores_without_places_keep_working() {
+    // MemoryStore and DirStore only implement get/put/has: the defaults go by hash
+    let s = MemoryStore::default();
+    let idx = content::add_bytes(&s, &data(300_000, 33)).unwrap();
+    let c = idx.chunk_refs().nth(1).unwrap();
+    let at = ChunkAt { root: idx.root(), chunk: c };
+    assert_eq!(s.get_at(&at), s.get(&c.hash));
+    assert!(s.have_map(&idx.root()).is_none());
+    assert_eq!(c.offset, idx.chunks[0].0 as u64);
 }

@@ -6,6 +6,21 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Node::set_dht_mode` with `DhtMode::{Auto, Server, Client}`, and `Node::dht_server`: a node can serve the DHT without a confirmed public address (a LAN or private DHT).
+- `Status::relay_advertising()` and `Event::RelayNotAdvertising`: whether a relay server has an external address to put in reservations, and why not.
+- `ChunkStore::get_at`, `put_at` and `have_map` with default implementations, and `ChunkRef`, `ChunkAt`, `HaveMap` and `FileIndex::chunk_refs`. Fetches check `have_map` before asking for chunks and store chunks with `put_at` (indexes with `put`); `write_to` and `read_range` read with `get_at`.
+- `Protocol` (libp2p's multiaddr protocol) is re-exported at the crate root.
+
+### Changed
+
+- Chunking is about 2.5 times faster (in place, summing only the bytes that can end a chunk). Chunk boundaries, and so roots, are unchanged; test vectors from 0.8.4 pin them.
+
+### Fixed
+
+- A relay server with no configured external address, listening only on private or loopback addresses, never handed out reservations clients accept. It now takes an address that two or more peers report seeing it at over direct connections, on a port it listens on.
+
 ## [0.8.4] - 2026-12-14
 
 ### Added

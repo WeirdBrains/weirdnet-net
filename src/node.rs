@@ -121,6 +121,26 @@ impl NodeConfig {
     }
 }
 
+/// Kademlia's mode: whether this node answers DHT queries and keeps records for others
+/// ([`Node::set_dht_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DhtMode {
+    /// libp2p's choice: a server once others confirm an address they reach it at (AutoNAT
+    /// counts only public ones), and always on a relay server with discovery on.
+    #[default]
+    Auto,
+    /// Always a server, also with no public address: for a DHT on a LAN or a private network.
+    Server,
+    /// Never a server: only asks others.
+    Client,
+}
+
+/// How long a relay server may go without an external address before it says so
+/// ([`Event::RelayNotAdvertising`](crate::Event::RelayNotAdvertising)).
+const RELAY_NOTICE_AFTER: Duration = Duration::from_secs(10);
+/// How many distinct addresses peers report seeing a relay at are remembered.
+const OBSERVED_MAX: usize = 64;
+
 /// Limits of the relay server: how many reservations and circuits it holds, and how long
 /// and how much one circuit may carry. [`RelayLimits::default`] keeps libp2p's defaults
 /// (circuits for hole punching and small requests: 2 minutes, 128 KiB);
@@ -277,6 +297,14 @@ pub struct Status {
     pub paused: bool,
 }
 
+impl Status {
+    /// Whether this node relays for others and has an external address to put in
+    /// reservations (without one, clients' reservations fail).
+    pub fn relay_advertising(&self) -> bool {
+        self.relay_server && !self.external.is_empty()
+    }
+}
+
 // rustc 1.100 flags code the `NetworkBehaviour` derive generates (matches on
 // uninhabited events) as unreachable; the allow has to sit on a module to reach it.
 #[allow(unreachable_code)]
@@ -328,6 +356,8 @@ enum Cmd<Q, R> {
     GetLocators { key: Vec<u8>, reply: oneshot::Sender<Result<Vec<crate::locator::LocatorRecord>>> },
     StopProviding { key: Vec<u8> },
     Providers { key: Vec<u8>, reply: oneshot::Sender<Result<Vec<PeerId>>> },
+    SetDhtMode { mode: DhtMode, reply: oneshot::Sender<Result<()>> },
+    DhtServer { reply: oneshot::Sender<Result<bool>> },
     Stop,
 }
 
@@ -703,6 +733,18 @@ impl<Q: Message, R: Message> Node<Q, R> {
     pub fn providers(&self, key: &[u8]) -> Result<Vec<PeerId>> {
         let key = key.to_vec();
         self.call(|reply| Cmd::Providers { key, reply }, Duration::from_secs(40))
+    }
+
+    /// Set Kademlia's mode. [`DhtMode::Server`] makes the node answer DHT queries and keep
+    /// records for others without a confirmed public address, as a DHT on a LAN or a private
+    /// network needs (by default such a node only asks). Takes effect at once.
+    pub fn set_dht_mode(&self, mode: DhtMode) -> Result<()> {
+        self.call(|reply| Cmd::SetDhtMode { mode, reply }, Duration::from_secs(5))
+    }
+
+    /// Whether Kademlia runs in server mode right now.
+    pub fn dht_server(&self) -> Result<bool> {
+        self.call(|reply| Cmd::DhtServer { reply }, Duration::from_secs(5))
     }
 
     /// Names servers to ask: the configured ones and the relays holding our reservation.
@@ -1294,6 +1336,25 @@ struct Loop<Q: Message, R: Message> {
     announcer: crate::provide::Announcer,
     /// Announcements the rate allows right now, and when that was worked out.
     announce_tokens: (f64, std::time::Instant),
+    /// Kademlia's mode as the app set it.
+    dht_mode: DhtMode,
+    /// A relay without configured external addresses: the peers that saw it at each address
+    /// (identify, direct connections, on a port it listens on).
+    observed: HashMap<Multiaddr, HashSet<PeerId>>,
+    /// Addresses taken as external from those observations.
+    observed_external: HashSet<Multiaddr>,
+    /// When the loop started, and whether "no external address" has been reported since the
+    /// relay last had one.
+    relay_notice: (std::time::Instant, bool),
+}
+
+/// An address's transport port: TCP (`false`) or UDP (`true`).
+fn port_of(a: &Multiaddr) -> Option<(bool, u16)> {
+    a.iter().find_map(|p| match p {
+        Protocol::Tcp(n) => Some((false, n)),
+        Protocol::Udp(n) => Some((true, n)),
+        _ => None,
+    })
 }
 
 fn path_of(relayed: bool) -> Path {
@@ -1359,6 +1420,10 @@ impl<Q: Message, R: Message> Loop<Q, R> {
             peer_apps: HashMap::new(),
             announcer: Default::default(),
             announce_tokens: (0.0, std::time::Instant::now()),
+            dht_mode: DhtMode::Auto,
+            observed: HashMap::new(),
+            observed_external: HashSet::new(),
+            relay_notice: (std::time::Instant::now(), false),
         }
     }
 
@@ -1435,9 +1500,7 @@ impl<Q: Message, R: Message> Loop<Q, R> {
         for hint in self.cfg.peers.clone() {
             self.dial_hint(&hint);
         }
-        if self.cfg.relay_server && self.cfg.discovery.is_enabled() {
-            self.swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
-        }
+        self.apply_dht_mode();
         if waiting == 0
             && let Some(r) = ready.take()
         {
@@ -1482,6 +1545,7 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                 _ = announce.tick(), if self.announcer.busy() && !self.paused => self.pump_announcements(),
                 _ = check.tick() => {
                     self.pump_announcements();
+                    self.check_relay_advertising();
                     self.retry_stuck_reservations();
                     self.retry_lost_reservations();
                     self.release_deferred(None);
@@ -1558,6 +1622,64 @@ impl<Q: Message, R: Message> Loop<Q, R> {
             if self.cfg.relay_server {
                 let _ = k.start_providing(kad::RecordKey::new(&self.profile.relay_key));
             }
+        }
+    }
+
+    fn apply_dht_mode(&mut self) {
+        let mode = match self.dht_mode {
+            DhtMode::Server => Some(kad::Mode::Server),
+            DhtMode::Client => Some(kad::Mode::Client),
+            DhtMode::Auto => (self.cfg.relay_server && self.cfg.discovery.is_enabled()).then_some(kad::Mode::Server),
+        };
+        self.swarm.behaviour_mut().kad.set_mode(mode);
+    }
+
+    /// A relay server with no external address can't hand out reservations: say so once,
+    /// after a grace period, and again each time it loses its last one.
+    fn check_relay_advertising(&mut self) {
+        if !self.cfg.relay_server || self.paused {
+            return;
+        }
+        if self.swarm.external_addresses().next().is_some() {
+            self.relay_notice.1 = false;
+            return;
+        }
+        if !self.relay_notice.1 && self.relay_notice.0.elapsed() >= RELAY_NOTICE_AFTER {
+            self.relay_notice.1 = true;
+            let reason = "no external address, so reservations carry no address and clients refuse them: set NodeConfig::external, \
+                          listen on a public address, or wait until two peers see this node at the same address on its listen port";
+            tracing::warn!("network: relay not advertising: {reason}");
+            self.hub.send(Event::RelayNotAdvertising { reason: reason.to_string() });
+        }
+    }
+
+    /// A relay with no configured external address takes an address two or more peers saw it
+    /// at over direct connections, on a port it listens on (a relay behind 1:1 NAT or a
+    /// forwarded port knows only private interface addresses).
+    fn observe(&mut self, peer: PeerId, conn: libp2p::swarm::ConnectionId, addr: &Multiaddr) {
+        if !self.cfg.relay_server || !self.cfg.external.is_empty() {
+            return;
+        }
+        if self.conns.get(&conn).is_none_or(|(_, relayed)| *relayed) {
+            return;
+        }
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) || !shareable(addr) {
+            return;
+        }
+        let addr: Multiaddr = addr.iter().filter(|p| !matches!(p, Protocol::P2p(_))).collect();
+        let Some(port) = port_of(&addr) else { return };
+        if !self.swarm.listeners().any(|l| port_of(l) == Some(port)) {
+            return;
+        }
+        if self.observed.len() >= OBSERVED_MAX && !self.observed.contains_key(&addr) {
+            self.observed.clear();
+        }
+        let seen = self.observed.entry(addr.clone()).or_default();
+        seen.insert(peer);
+        if seen.len() >= 2 && self.observed_external.insert(addr.clone()) {
+            tracing::info!("network: peers reach this relay at {addr}; announcing it");
+            self.swarm.add_external_address(addr);
+            self.refresh();
         }
     }
 
@@ -2036,6 +2158,14 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                 self.pump_announcements();
                 let _ = reply.send(r);
             }
+            Cmd::SetDhtMode { mode, reply } => {
+                self.dht_mode = mode;
+                self.apply_dht_mode();
+                let _ = reply.send(Ok(()));
+            }
+            Cmd::DhtServer { reply } => {
+                let _ = reply.send(Ok(self.swarm.behaviour().kad.mode() == kad::Mode::Server));
+            }
             Cmd::SetProvideLimits { limits } => {
                 self.swarm.behaviour_mut().kad.store_mut().limits = limits;
             }
@@ -2088,7 +2218,10 @@ impl<Q: Message, R: Message> Loop<Q, R> {
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
                 // a relay keeps to its configured addresses (or at least routable ones)
-                if self.cfg.relay_server && (!routable(&address) || (!self.cfg.external.is_empty() && !self.cfg.external.contains(&address))) {
+                if self.cfg.relay_server
+                    && !self.observed_external.contains(&address)
+                    && (!routable(&address) || (!self.cfg.external.is_empty() && !self.cfg.external.contains(&address)))
+                {
                     self.swarm.remove_external_address(&address);
                 } else {
                     self.hub.send(Event::External { addr: address, confirmed: true });
@@ -2310,7 +2443,8 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                     self.seen(Sighting { peer: p, addrs: addrs.iter().map(|a| a.to_string()).collect(), caps: None, agent: None, source: "mdns" });
                 }
             }
-            BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+            BehaviourEvent::Identify(identify::Event::Received { peer_id, info, connection_id }) => {
+                self.observe(peer_id, connection_id, &info.observed_addr);
                 let protos: Vec<String> = info.protocols.iter().map(|p| p.to_string()).collect();
                 let mut caps = vec![];
                 if protos.iter().any(|p| p == self.profile.protocol) {

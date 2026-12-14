@@ -62,6 +62,16 @@ impl FileIndex {
         hex(&self.root())
     }
 
+    /// Each chunk with its ordinal and offset, in order.
+    pub fn chunk_refs(&self) -> impl Iterator<Item = super::ChunkRef> + '_ {
+        let mut at = 0u64;
+        self.chunks.iter().enumerate().map(move |(i, (len, hash))| {
+            let c = super::ChunkRef { ordinal: i as u64, offset: at, len: *len, hash: *hash };
+            at += *len as u64;
+            c
+        })
+    }
+
     /// The chunks covering `offset..offset + len`: (index, the chunk's offset in the file).
     pub fn covering(&self, offset: u64, len: u64) -> Vec<(usize, u64)> {
         let end = offset.saturating_add(len).min(self.size);

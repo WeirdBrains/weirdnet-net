@@ -31,8 +31,9 @@ pub use error::{NetError, Result};
 pub use events::{Event, Events, StatusWatch};
 pub use exchange::{Answer, DEFAULT_TTL_MS, Derived, Offer, Token, normalize_code};
 pub use libp2p::identity::{Keypair, PublicKey};
+pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
-pub use node::{Handler, Message, Node, NodeConfig, RelayLimits, Sighting, Status};
+pub use node::{DhtMode, Handler, Message, Node, NodeConfig, RelayLimits, Sighting, Status};
 pub use peers::{DiscoveryMode, PeerHint, decode_peers, encode_peers};
 pub use profile::{Profile, RESERVED_LINK_SCHEME, WEIRDNET};
 pub use provide::{ProvideLimits, ProvideStatus};
@@ -106,6 +107,8 @@ mod ingress_tests;
 mod member_tests;
 #[cfg(test)]
 mod names_tests;
+#[cfg(test)]
+mod net085_tests;
 #[cfg(test)]
 mod provide_tests;
 #[cfg(test)]
