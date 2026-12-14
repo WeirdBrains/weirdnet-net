@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-12-14: content at scale, design and bench (branch `design/content-at-scale`)
+
+- What changed: [`docs/design/content-at-scale.md`](docs/design/content-at-scale.md), the design for large files in the content module (hierarchical index with no per-file ceiling and old-peer compatibility, pipelined protocol 2, a file-backed store, scheduling, caps, have-maps, providers, paths, the serve policy, async fetch with progress, relay external addresses, API changes for 0.9.0, dependents and order), and [`examples/content_bench.rs`](examples/content_bench.rs), the harness behind its measurements. Not merged to main. Commit SHA: see the commit that adds this entry.
+- Checks run: `cargo fmt --check` and `cargo clippy --all-targets -D warnings`; the bench ran at 1 GiB, 10 GiB and 150 GiB (results in section 1 of the doc).
+- Not tested: real links (all fetches over loopback) and files past 150 GiB.
+- What's left and next: review the design; then 0.8.5 (relay external addresses, `set_dht_mode`, the `Protocol` re-export, chunker speed) and the 0.9.0 steps in section 18.
+
 ## 2026-12-14: v0.8.4 released
 
 - What changed: released with `scripts/weirdnet_release.py --patch` from [`5e9a8e5`](https://github.com/WeirdBrains/weirdnet-net/commit/5e9a8e53f66328f9f95388e0e5f6984bee5e711c) (merge of `provide-at-scale`; CI green on Linux, macOS, Windows, Android, iOS and the netns harness, as on the branch commit [`d781967`](https://github.com/WeirdBrains/weirdnet-net/commit/d781967)). Release commit [`e604410`](https://github.com/WeirdBrains/weirdnet-net/commit/e6044103abaa1c7393dfd65e38ce8190150f98a7), tag [v0.8.4](https://github.com/WeirdBrains/weirdnet-net/releases/tag/v0.8.4), on [crates.io](https://crates.io/crates/weirdnet-net/0.8.4) and [docs.rs](https://docs.rs/weirdnet-net/0.8.4).
