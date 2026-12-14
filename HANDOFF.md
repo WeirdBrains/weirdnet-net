@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-12-14: design update from the downstream API review
+
+- What changed: [docs/design/content-at-scale.md](docs/design/content-at-scale.md) gains section 19 (what 0.9.0 ships for each reviewed item, including the sealed-file design) and section 2 now states the frozen Compat cutoff (`COMPAT_MAX_INDEX` 67,108,864 bytes, 1,864,134 chunks) and the frozen tree layout, with the API as built on branch `content-0.9`. Commit SHA: d79c499 and the commit that adds this entry.
+- Checks run: none (a document); the API it describes builds and passes its tests on `content-0.9`.
+- Not tested: nothing else.
+- What's left and next: API feedback, then 0.9.0.
+
 ## 2026-12-14: content at scale, design and bench (branch `design/content-at-scale`)
 
 - What changed: [`docs/design/content-at-scale.md`](docs/design/content-at-scale.md), the design for large files in the content module (hierarchical index with no per-file ceiling and old-peer compatibility, pipelined protocol 2, a file-backed store, scheduling, caps, have-maps, providers, paths, the serve policy, async fetch with progress, relay external addresses, API changes for 0.9.0, dependents and order), and [`examples/content_bench.rs`](examples/content_bench.rs), the harness behind its measurements. Not merged to main. Commit SHA: see the commit that adds this entry.
