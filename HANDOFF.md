@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-12-14: v0.8.4 released
+
+- What changed: released with `scripts/weirdnet_release.py --patch` from [`5e9a8e5`](https://github.com/WeirdBrains/weirdnet-net/commit/5e9a8e53f66328f9f95388e0e5f6984bee5e711c) (merge of `provide-at-scale`; CI green on Linux, macOS, Windows, Android, iOS and the netns harness, as on the branch commit [`d781967`](https://github.com/WeirdBrains/weirdnet-net/commit/d781967)). Release commit [`e604410`](https://github.com/WeirdBrains/weirdnet-net/commit/e6044103abaa1c7393dfd65e38ce8190150f98a7), tag [v0.8.4](https://github.com/WeirdBrains/weirdnet-net/releases/tag/v0.8.4), on [crates.io](https://crates.io/crates/weirdnet-net/0.8.4) and [docs.rs](https://docs.rs/weirdnet-net/0.8.4).
+- Checks run: the release script's checks (`cargo fmt --check`, clippy, `cargo test --locked`, `cargo package`), `cargo publish` verification, and `cargo semver-checks` against 0.8.3 beforehand.
+- Not tested: live networks and relayed paths for this change.
+- What's left and next: dependents pick it up through their caret requirements; apps pinning `=0.8.3` move when they next release.
+
 ## 2026-12-14: any number of provided DHT keys, announced a few at a time (for 0.8.4)
 
 - What changed: a node could announce at most 1024 DHT keys (libp2p's `MemoryStore` default, shared with the keys it kept for others), and libp2p republished every provided key at once every 12 hours. The node now uses its own store (`provide::Store`) with separate limits for its own keys (no limit by default), keys kept for others (65,536) and value records (4,096), and a paced announcer: new keys first, then republishes as they come due, at `ProvideLimits::announce_rate` (10 per second) with at most `max_in_flight` (16) under way. New `Node::provide_many`, `Node::set_provide_limits` and `Node::provide_status`. A provided key is answered for locally right away. Commit SHA: see the commit that adds this entry.
