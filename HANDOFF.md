@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-12-14: any number of provided DHT keys, announced a few at a time (for 0.8.4)
+
+- What changed: a node could announce at most 1024 DHT keys (libp2p's `MemoryStore` default, shared with the keys it kept for others), and libp2p republished every provided key at once every 12 hours. The node now uses its own store (`provide::Store`) with separate limits for its own keys (no limit by default), keys kept for others (65,536) and value records (4,096), and a paced announcer: new keys first, then republishes as they come due, at `ProvideLimits::announce_rate` (10 per second) with at most `max_in_flight` (16) under way. New `Node::provide_many`, `Node::set_provide_limits` and `Node::provide_status`. A provided key is answered for locally right away. Commit SHA: see the commit that adds this entry.
+- Checks run: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test` (117 passed, 1 ignored), `RUSTDOCFLAGS=-D warnings cargo doc --no-deps`, `cargo semver-checks` against 0.8.3 (no semver update required). New tests: the store takes 5,000 own keys and keeps separate limits that change at run time; the announcer works a budget at a time, new keys first, skipping dropped keys; a node announces 1,500 roots over the in-memory transport and another node finds it for roots 0, 1024 and 1499; the own-key limit is enforced. Before this change the 1,025th `provide` failed with "the store cannot contain any more provider records".
+- Not tested: live networks and relayed paths for this change.
+- What's left and next: release 0.8.4.
+
 ## 2026-11-26: v0.8.3 released
 
 - What changed: released with `scripts/weirdnet_release.py --patch` from [`f12a40a`](https://github.com/WeirdBrains/weirdnet-net/commit/f12a40a06e9bfc2c3ba20f0049c72b31f937988a) (CI green on Linux, macOS, Windows, Android and iOS). Release commit [`641708d`](https://github.com/WeirdBrains/weirdnet-net/commit/641708d42cecb5198a5f1bebe1642de33cf57389), tag [v0.8.3](https://github.com/WeirdBrains/weirdnet-net/releases/tag/v0.8.3) (CI green on both), on [crates.io](https://crates.io/crates/weirdnet-net/0.8.3) and [docs.rs](https://docs.rs/weirdnet-net/0.8.3).

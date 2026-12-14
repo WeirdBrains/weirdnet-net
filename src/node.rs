@@ -22,7 +22,7 @@ use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::{Boxed, MemoryTransport, Transport};
 use libp2p::core::upgrade::Version;
 use libp2p::identity::Keypair;
-use libp2p::kad::{self, store::MemoryStore, store::RecordStore};
+use libp2p::kad::{self, store::RecordStore};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
 use libp2p::swarm::behaviour::toggle::Toggle;
@@ -289,7 +289,7 @@ mod wire {
         pub(super) names: request_response::Behaviour<crate::wire::Codec<NamesRequest, NamesResponse>>,
         pub(super) identify: identify::Behaviour,
         pub(super) ping: ping::Behaviour,
-        pub(super) kad: kad::Behaviour<MemoryStore>,
+        pub(super) kad: kad::Behaviour<crate::provide::Store>,
         pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(super) relay_client: relay::client::Behaviour,
         pub(super) relay_server: Toggle<relay::Behaviour>,
@@ -321,6 +321,9 @@ enum Cmd<Q, R> {
     RemovePeer { peer: PeerId, reply: oneshot::Sender<Result<()>> },
     ListPeers { reply: oneshot::Sender<Result<Vec<PeerHint>>> },
     Provide { key: Vec<u8>, reply: oneshot::Sender<Result<()>> },
+    ProvideMany { keys: Vec<Vec<u8>>, reply: oneshot::Sender<Result<usize>> },
+    SetProvideLimits { limits: crate::provide::ProvideLimits },
+    ProvideStatus { reply: oneshot::Sender<Result<crate::provide::ProvideStatus>> },
     PutLocator { rec: crate::locator::LocatorRecord, reply: oneshot::Sender<Result<()>> },
     GetLocators { key: Vec<u8>, reply: oneshot::Sender<Result<Vec<crate::locator::LocatorRecord>>> },
     StopProviding { key: Vec<u8> },
@@ -386,7 +389,10 @@ fn behaviour<Q: Message, R: Message>(
         [(StreamProtocol::new(p.names), if cfg.names_server.is_some() { ProtocolSupport::Full } else { ProtocolSupport::Outbound })],
         request_response::Config::default().with_request_timeout(Duration::from_secs(20)),
     );
-    let kad = kad::Behaviour::with_config(peer, MemoryStore::new(peer), kcfg);
+    // provided keys are announced by the node's own paced announcer (crate::provide), not
+    // all at once by libp2p's republish job
+    kcfg.set_provider_publication_interval(None);
+    let kad = kad::Behaviour::with_config(peer, crate::provide::Store::new(peer, Default::default()), kcfg);
     let mdns = if cfg.discovery.is_enabled() && cfg.mdns && !cfg.memory {
         Some(mdns::tokio::Behaviour::new(mdns::Config::default(), peer).map_err(net_err)?)
     } else {
@@ -664,10 +670,29 @@ impl<Q: Message, R: Message> Node<Q, R> {
 
     /// Announce in the DHT that this node provides `key` (see
     /// [`content::provider_key`](crate::content::provider_key)); kept and re-announced until
-    /// [`stop_providing`](Self::stop_providing) or the node stops.
+    /// [`stop_providing`](Self::stop_providing) or the node stops. Announcements go out at the
+    /// pace [`ProvideLimits`](crate::ProvideLimits) sets, new keys first, so thousands of keys
+    /// don't go out at once; the key is answered for locally right away.
     pub fn provide(&self, key: &[u8]) -> Result<()> {
         let key = key.to_vec();
         self.call(|reply| Cmd::Provide { key, reply }, Duration::from_secs(5))
+    }
+
+    /// [`provide`](Self::provide) many keys in one call; returns how many were taken (fewer
+    /// than asked once [`ProvideLimits::max_local_keys`](crate::ProvideLimits::max_local_keys)
+    /// is reached; an error if none were).
+    pub fn provide_many(&self, keys: Vec<Vec<u8>>) -> Result<usize> {
+        self.call(|reply| Cmd::ProvideMany { keys, reply }, Duration::from_secs(30))
+    }
+
+    /// Change how many DHT keys the node holds and how fast it announces its own.
+    pub fn set_provide_limits(&self, limits: crate::provide::ProvideLimits) -> Result<()> {
+        self.tx.send(Cmd::SetProvideLimits { limits }).map_err(|_| stopped())
+    }
+
+    /// How many keys this node provides and how its announcements stand.
+    pub fn provide_status(&self) -> Result<crate::provide::ProvideStatus> {
+        self.call(|reply| Cmd::ProvideStatus { reply }, Duration::from_secs(5))
     }
 
     pub fn stop_providing(&self, key: &[u8]) -> Result<()> {
@@ -1265,6 +1290,10 @@ struct Loop<Q: Message, R: Message> {
     serving: Arc<std::sync::atomic::AtomicBool>,
     /// The apps each connected peer announces (identify).
     peer_apps: HashMap<PeerId, Vec<String>>,
+    /// Provided keys and when each is announced next.
+    announcer: crate::provide::Announcer,
+    /// Announcements the rate allows right now, and when that was worked out.
+    announce_tokens: (f64, std::time::Instant),
 }
 
 fn path_of(relayed: bool) -> Path {
@@ -1328,6 +1357,8 @@ impl<Q: Message, R: Message> Loop<Q, R> {
             relay_pending: HashSet::new(),
             serving: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             peer_apps: HashMap::new(),
+            announcer: Default::default(),
+            announce_tokens: (0.0, std::time::Instant::now()),
         }
     }
 
@@ -1416,6 +1447,10 @@ impl<Q: Message, R: Message> Loop<Q, R> {
         tokio::pin!(ready_deadline);
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         let mut check = tokio::time::interval(Duration::from_secs(1));
+        // while announcements are queued or under way, start the next ones promptly (new
+        // queries only make progress once the swarm is polled again)
+        let mut announce = tokio::time::interval(Duration::from_millis(100));
+        announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -1444,7 +1479,9 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                     }
                 }
                 _ = tick.tick() => self.periodic(),
+                _ = announce.tick(), if self.announcer.busy() && !self.paused => self.pump_announcements(),
                 _ = check.tick() => {
+                    self.pump_announcements();
                     self.retry_stuck_reservations();
                     self.retry_lost_reservations();
                     self.release_deferred(None);
@@ -1456,6 +1493,47 @@ impl<Q: Message, R: Message> Loop<Q, R> {
         }
         for (_, tx) in self.names_pending.drain() {
             let _ = tx.send(Err(NetError::Network("the node stopped".into())));
+        }
+    }
+
+    /// Keep `key` as one this node provides: in the local store right away (so lookups that
+    /// reach us find it), announced to the DHT by [`Self::pump_announcements`].
+    fn add_provided(&mut self, key: Vec<u8>) -> Result<()> {
+        if self.announcer.contains(&key) {
+            return Ok(());
+        }
+        let me = *self.swarm.local_peer_id();
+        let rec = kad::ProviderRecord::new(kad::RecordKey::new(&key), me, vec![]);
+        self.swarm.behaviour_mut().kad.store_mut().add_provider(rec).map_err(net_err)?;
+        self.announcer.add(key);
+        Ok(())
+    }
+
+    /// Start the announcements the rate and the in-flight limit allow: new keys first, then
+    /// republishes that are due.
+    fn pump_announcements(&mut self) {
+        let limits = self.swarm.behaviour_mut().kad.store_mut().limits;
+        let now = std::time::Instant::now();
+        let rate = limits.announce_rate.max(1) as f64;
+        let (tokens, at) = self.announce_tokens;
+        let tokens = (tokens + now.duration_since(at).as_secs_f64() * rate).min(rate);
+        self.announce_tokens = (tokens, now);
+        if self.paused || !self.cfg.discovery.is_enabled() || routing_empty(&mut self.swarm.behaviour_mut().kad) {
+            return;
+        }
+        let budget = (tokens as usize).min(limits.max_in_flight.saturating_sub(self.announcer.in_flight.len()));
+        if budget == 0 {
+            return;
+        }
+        let keys = self.announcer.next(now, budget, limits.republish);
+        self.announce_tokens.0 -= keys.len() as f64;
+        for k in keys {
+            match self.swarm.behaviour_mut().kad.start_providing(kad::RecordKey::new(&k)) {
+                Ok(q) => {
+                    self.announcer.in_flight.insert(q, k);
+                }
+                Err(e) => tracing::debug!("network: cannot announce a key: {e}"),
+            }
         }
     }
 
@@ -1939,14 +2017,33 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                 let _ = reply.send(Ok(self.cfg.peers.clone()));
             }
             Cmd::Provide { key, reply } => {
-                if let Err(e) = self.require_discovery() {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                let r = self.swarm.behaviour_mut().kad.start_providing(kad::RecordKey::new(&key)).map(|_| ()).map_err(net_err);
+                let r = self.require_discovery().and_then(|_| self.add_provided(key));
+                self.pump_announcements();
                 let _ = reply.send(r);
             }
+            Cmd::ProvideMany { keys, reply } => {
+                let r = self.require_discovery().and_then(|_| {
+                    let mut n = 0;
+                    for k in keys {
+                        match self.add_provided(k) {
+                            Ok(()) => n += 1,
+                            Err(e) if n == 0 => return Err(e),
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(n)
+                });
+                self.pump_announcements();
+                let _ = reply.send(r);
+            }
+            Cmd::SetProvideLimits { limits } => {
+                self.swarm.behaviour_mut().kad.store_mut().limits = limits;
+            }
+            Cmd::ProvideStatus { reply } => {
+                let _ = reply.send(Ok(self.announcer.status()));
+            }
             Cmd::StopProviding { key } => {
+                self.announcer.remove(&key);
                 if self.cfg.discovery.is_enabled() {
                     self.swarm.behaviour_mut().kad.stop_providing(&kad::RecordKey::new(&key));
                 }
@@ -2247,6 +2344,13 @@ impl<Q: Message, R: Message> Loop<Q, R> {
                     && let Some(a) = info.listen_addrs.iter().filter(|a| shareable(a)).min_by_key(|a| reach_rank(a))
                 {
                     self.add_relay(a.clone().with(Protocol::P2p(peer_id)));
+                }
+            }
+            BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed { id, result: kad::QueryResult::StartProviding(_), step, .. })
+                if self.announcer.in_flight.contains_key(&id) =>
+            {
+                if step.last {
+                    self.announcer.in_flight.remove(&id);
                 }
             }
             BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed { id, result: kad::QueryResult::GetProviders(r), step, .. })

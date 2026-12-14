@@ -376,3 +376,52 @@ fn a_trusted_peer_caches_the_newest_pushed_record() {
     }
     assert_eq!(c.len(), 2);
 }
+
+#[test]
+fn a_node_announces_thousands_of_content_roots_a_few_at_a_time() {
+    use crate::ProvideLimits;
+    use crate::content::provider_key;
+    let (r, raddr) = relay();
+    let boot = || NodeConfig { bootstrap: vec![raddr.clone()], ..mem(true) };
+    let b = Node::start(&WEIRDNET, Keypair::generate_ed25519(), boot(), Arc::new(Greeter)).unwrap();
+    let c = Node::start(&WEIRDNET, Keypair::generate_ed25519(), boot(), Arc::new(Greeter)).unwrap();
+    wait("bootstrap", || b.status().connected.contains(&r.peer_id().to_string()) && c.status().connected.contains(&r.peer_id().to_string()));
+    b.set_provide_limits(ProvideLimits { announce_rate: 400, ..Default::default() }).unwrap();
+    // past libp2p's default store limit of 1024 provided keys
+    let keys: Vec<Vec<u8>> = (0..1500u32).map(|i| provider_key(blake3::hash(&i.to_be_bytes()).as_bytes())).collect();
+    assert_eq!(b.provide_many(keys.clone()).unwrap(), 1500);
+    let st = b.provide_status().unwrap();
+    assert_eq!(st.keys, 1500);
+    assert!(st.announced <= 400, "announced {} at once", st.announced);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while b.provide_status().unwrap().waiting > 0 || b.provide_status().unwrap().in_flight > 0 {
+        assert!(Instant::now() < deadline, "announcing timed out: {:?}", b.provide_status().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(b.provide_status().unwrap().announced, 1500);
+    for k in [&keys[0], &keys[1024], &keys[1499]] {
+        let mut found = vec![];
+        wait("provider", || {
+            found = c.providers(k).unwrap_or_default();
+            found.contains(&b.peer_id())
+        });
+    }
+    // a key provided again is not announced twice; a dropped key is no longer counted
+    b.provide(&keys[3]).unwrap();
+    b.stop_providing(&keys[3]).unwrap();
+    wait("dropped", || b.provide_status().unwrap().keys == 1499);
+}
+
+#[test]
+fn the_provided_key_limit_is_the_nodes_own_setting() {
+    use crate::ProvideLimits;
+    let n = Node::start(&WEIRDNET, Keypair::generate_ed25519(), mem(false), Arc::new(Greeter)).unwrap();
+    n.set_provide_limits(ProvideLimits { max_local_keys: 10, ..Default::default() }).unwrap();
+    let keys: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 8]).collect();
+    assert_eq!(n.provide_many(keys).unwrap(), 10);
+    assert!(n.provide(&[99; 8]).is_err());
+    assert!(n.provide_many(vec![vec![98; 8]]).is_err());
+    // with no peers yet nothing is announced, and the keys wait their turn
+    let st = n.provide_status().unwrap();
+    assert_eq!((st.keys, st.waiting, st.announced), (10, 10, 0));
+}

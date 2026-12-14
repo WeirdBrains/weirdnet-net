@@ -6,6 +6,15 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Node::provide_many`, `Node::set_provide_limits` and `Node::provide_status`, with `ProvideLimits` and `ProvideStatus`.
+
+### Changed
+
+- A node can provide any number of DHT keys (content roots), not 1024. Keys it keeps for other peers have their own limit (65,536 by default), and value records 4,096.
+- Provided keys are announced and republished a few at a time (10 per second, 16 at once by default) instead of all at once, new keys first.
+
 ## [0.8.3] - 2026-11-26
 
 ### Fixed
