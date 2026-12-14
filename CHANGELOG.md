@@ -6,6 +6,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
 ### Added
 
 - A tree index (`WNCIDX02`) for files past the flat index's reach: `IndexFormat` (`Compat`, the default, keeps the flat index up to `COMPAT_MAX_CHUNKS` = 1,864,134 chunks, so every root 0.8 can make is unchanged; `Tree`), `FileRef`, `IndexReader` (`open` takes `&dyn ChunkStore`), `LEAF_CHUNKS`, `FANOUT`, `MAX_DEPTH`, `COMPAT_MAX_INDEX` and `compat_is_flat`. The tree layout is frozen and pinned by test vectors.
@@ -219,7 +221,8 @@ All notable changes to weirdnet-net are listed here. The format follows
 - First release, extracted from Muninn: the Weirdnet libp2p node with identities, Kademlia,
   relays, hole punching and request-response protocols.
 
-[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.5...v0.9.0
 [0.8.5]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/WeirdBrains/weirdnet-net/compare/v0.8.2...v0.8.3
