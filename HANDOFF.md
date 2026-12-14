@@ -2,6 +2,13 @@
 
 Running notes for [weirdnet-net](https://github.com/WeirdBrains/weirdnet-net), newest first.
 
+## 2026-12-14: v0.8.5 released
+
+- What changed: released with `scripts/weirdnet_release.py --patch` from [`ca0a9b7`](https://github.com/WeirdBrains/weirdnet-net/commit/ca0a9b7) (fast-forwarded to `main`; CI green on Linux, macOS, Windows, Android, iOS and the netns harness, on the branch and on `main`). Release commit [`f647e60`](https://github.com/WeirdBrains/weirdnet-net/commit/f647e600d881eb7c150c6b4b15864750d081936f), tag [v0.8.5](https://github.com/WeirdBrains/weirdnet-net/releases/tag/v0.8.5) (CI green on both), on [crates.io](https://crates.io/crates/weirdnet-net/0.8.5) and [docs.rs](https://docs.rs/weirdnet-net/0.8.5).
+- Checks run: the release script's checks (`cargo fmt --check`, clippy, `cargo test --locked`, `cargo package`), `cargo publish` verification, and `cargo semver-checks` against 0.8.4 beforehand (no semver update required).
+- Not tested: relays behind real NAT, and live networks.
+- What's left and next: dependents pick it up through their caret requirements.
+
 ## 2026-12-14: relay external addresses, DHT mode, faster chunking, placed chunk stores (for 0.8.5)
 
 - What changed: a relay server with no configured external address now takes an address that two or more peers report seeing it at over direct connections, on a port it listens on, so a relay behind 1:1 NAT or a forwarded port (or on a LAN) can hand out reservations; `Status::relay_advertising()` and `Event::RelayNotAdvertising` (sent 10 s after start without one, and whenever the last one goes) show it. `Node::set_dht_mode(DhtMode::{Auto, Server, Client})` and `Node::dht_server` let a node serve the DHT without a public address. `Protocol` is re-exported. Chunking works in place and skips summing the first `MIN_CHUNK - WINDOW` bytes of each chunk (the rolling sum depends only on the last 64 bytes), about 2.7 times faster in a release build (426 to 1,135 MiB/s on 1 GiB in memory), with identical boundaries. `ChunkStore` gains `get_at`, `put_at` and `have_map` with defaults (`ChunkRef`, `ChunkAt`, `HaveMap`, `FileIndex::chunk_refs`); fetches skip what the have-map lists, store chunks with `put_at` (at every place a chunk occurs) and indexes with `put`; `write_to`, `read_range` and `complete` use them. Commit SHA: see the commit that adds this entry.
